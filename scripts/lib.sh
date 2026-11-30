@@ -116,3 +116,42 @@ detect_python_scan_files() {
   fi
   echo "${found}"
 }
+
+# npm_uses_workspaces DIR
+# Exit 0 if DIR/package.json declares npm "workspaces", 1 otherwise. The setup
+# action only caches the installed node_modules folder for single-package
+# projects: a workspace install also writes node_modules folders inside each
+# workspace package, which one cached top-level folder would not bring back.
+npm_uses_workspaces() {
+  local dir="$1"
+  [ -f "${dir}/package.json" ] && grep -q '"workspaces"' "${dir}/package.json"
+}
+
+# python_deps_fingerprint DIR SOURCE_FILE EXTRAS
+# Print one SHA-256 that changes whenever anything deciding which Python
+# packages get installed changes: SOURCE_FILE (requirements.txt or
+# pyproject.toml), every other requirements*.txt / constraints*.txt next to it
+# or under requirements/ (a requirements.txt can pull those in with -r / -c),
+# and the pip extras list. The setup action uses it in the virtualenv cache
+# key, so editing any of them installs fresh instead of reusing stale packages.
+python_deps_fingerprint() {
+  local dir="$1"
+  local source_file="$2"
+  local extras="$3"
+  require_cmd sha256sum
+  require_file "${dir}/${source_file}"
+  (
+    cd "${dir}"
+    shopt -s nullglob
+    # Sorted and de-duplicated so the same set of files always hashes the
+    # same, whatever order the shell lists them in.
+    files="$(printf '%s\n' "${source_file}" requirements*.txt constraints*.txt requirements/*.txt | LC_ALL=C sort -u)"
+    {
+      echo "extras=${extras}"
+      while IFS= read -r f; do
+        echo "file=${f}"
+        cat "${f}"
+      done <<< "${files}"
+    } | sha256sum | cut -d' ' -f1
+  )
+}

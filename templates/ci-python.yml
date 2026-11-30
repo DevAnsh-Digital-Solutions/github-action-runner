@@ -1,0 +1,74 @@
+# Starter CI for a Python project.
+#
+# Copy this file into your repo as .github/workflows/ci.yml. Lines marked
+# "CHANGE ME" are the only ones most projects need to touch. It follows the
+# org policy (docs/CHECK-POLICY.md in github-action-runner):
+#   - every PR:            lint, unit tests, coverage, dependency scan, secret scan
+#   - PRs into main:       the same, plus the advisory AI review
+#   - push to main:        secret scan again (catches a secret pushed without a PR)
+#   - every night:         dependency scan (catches newly published advisories)
+#
+# Your repo must be private or internal and in the same org; public repos
+# can't call this workflow.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 3 * * *'   # every night at 03:00 UTC (runs on the default branch)
+
+# Cancel old runs: a new push to a PR stops that PR's run that is still
+# going. Pushes to main and nightly runs each get their own group (run_id),
+# so they are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:            # all four are required, even for checks you turn off
+  contents: read
+  security-events: write
+  actions: read
+  pull-requests: write
+
+jobs:
+  pr-checks:
+    if: github.event_name == 'pull_request'
+    uses: DevAnsh-Digital-Solutions/github-action-runner/.github/workflows/central-ci.yml@v1
+    with:
+      language: python
+      working_dir: .                   # CHANGE ME if requirements.txt / pyproject.toml is in a subfolder
+      coverage_threshold: 80           # CHANGE ME to your team's minimum
+      python_version: '3.12'           # CHANGE ME to the Python version you use
+      # AI review: comments only, never blocks. Delete these 3 lines (and
+      # the secrets block) if you don't use it.
+      enable_llm_review: ${{ github.base_ref == 'main' }}
+      llm_provider: gemini             # CHANGE ME: gemini | openai-compatible | anthropic
+      llm_model: gemini-2.5-flash      # CHANGE ME to an exact model name
+    secrets:
+      ai_token: ${{ secrets.AI_TOKEN }}
+
+  after-merge-secret-scan:
+    if: github.event_name == 'push'
+    uses: DevAnsh-Digital-Solutions/github-action-runner/.github/workflows/central-ci.yml@v1
+    with:
+      language: python
+      working_dir: .                   # CHANGE ME (same as above)
+      enable_lint: false
+      enable_unit_test: false
+      enable_coverage: false
+      enable_dependency_scan: false
+      enable_secret_scan: true
+
+  nightly-dependency-scan:
+    if: github.event_name == 'schedule'
+    uses: DevAnsh-Digital-Solutions/github-action-runner/.github/workflows/central-ci.yml@v1
+    with:
+      language: python
+      working_dir: .                   # CHANGE ME (same as above)
+      enable_lint: false
+      enable_unit_test: false
+      enable_coverage: false
+      enable_dependency_scan: true
+      enable_secret_scan: false

@@ -1,5 +1,11 @@
 # Consumer workflow: Python
 
+> **Quickest start:** copy [`templates/ci-python.yml`](../../templates/ci-python.yml) — the
+> full org-recommended setup with comments, including
+> [cancel old runs](../../README.md#cancel-old-runs). Use a variant below
+> only if you want fewer checks; you can add the template's `concurrency:`
+> block to any of them.
+
 Copy one of the variants below into your repo as `.github/workflows/ci.yml`.
 `@v1` always gives you the latest `v1.x.y`; pin `@v1.0.0` instead if you
 want nothing to change until you update it. Before you start, check
