@@ -6,7 +6,7 @@ tag `v1` points at the latest `v1.x.y` (see
 
 ---
 
-## v1.3.0 — not released yet (test version `v1.3.0-rc.1`)
+## v1.3.0 — not released yet (test version `v1.3.0-rc.2`)
 
 Phase 2 of the improvement plan: one combined result, and no AI spend on
 PRs with nothing to review. Builds on `v1.2.0-rc.1`. Additive: one new input
@@ -22,7 +22,9 @@ already grant (`contents: read`, `pull-requests: write`).
   The advisory AI review is not part of it. Repos can now require this one
   status check instead of one per check.
 - **`enable_summary_comment`** (default `false`): also posts the CI Result
-  table as one PR comment, edited on each push.
+  table as one PR comment, edited on each push. Not posted when
+  `enable_llm_review` is on: the AI review comment already shows the same
+  table, so a PR gets one comment, not two (`rc.2`).
 - **AI review skips the model call** when every file a PR changes matches
   `llm_exclude_paths`, e.g. a lockfile-only Dependabot bump. The comment
   then says there was nothing to review, lists those files, and still shows

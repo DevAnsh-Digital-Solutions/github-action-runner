@@ -670,7 +670,9 @@ there. The name GitHub shows is `<your job id> / CI Result`, for example
 `pr-checks / CI Result` with the starter templates.
 
 Want the table on the PR itself? Set `enable_summary_comment: true`: the bot
-posts it once and edits it on every push.
+posts it once and edits it on every push. With the AI review on, this comment
+is not posted: the AI review comment already shows the same table, so a PR
+gets one comment, not two.
 
 On a **private repo without GitHub Code Security**, an *Upload SARIF* step
 shows a warning and carries on. That is normal; all results are still in the
@@ -696,7 +698,7 @@ Everything goes under `with:` in your `ci.yml`.
 | `coverage_threshold` | `80` | Minimum % of lines your tests must run |
 | `python_version` | `3.12` | Python version (Python projects only) |
 | `enable_cache` | `true` | Reuse installed dependencies from earlier jobs and runs when nothing changed ([how](#dependency-caching)) |
-| `enable_summary_comment` | `false` | Also post the [CI Result](#ci-result-one-check-to-rule-them-all) table as a PR comment, updated on each push |
+| `enable_summary_comment` | `false` | Also post the [CI Result](#ci-result-one-check-to-rule-them-all) table as a PR comment, updated on each push. Not posted when `enable_llm_review` is on (that comment already has the table) |
 | `runner_label` | `ubuntu-latest` | Machine type; must be Linux x64 |
 
 **AI review settings**
@@ -928,6 +930,7 @@ jobs:
 | `@v1.1.0-rc.4` | Test version of `v1.1.0` (AI review reads every check). Only for testing. |
 | `@v1.2.0-rc.1` | Test version of `v1.2.0` (dependency caching). Only for testing. |
 | `@v1.3.0-rc.1` | Test version of `v1.3.0` (CI Result, AI review skips lockfile-only PRs). Only for testing. |
+| `@v1.3.0-rc.2` | Same, plus: no CI Result comment when the AI review is on. Only for testing. |
 
 A breaking change gets a new major version (`v2`); `v1` keeps working.
 
