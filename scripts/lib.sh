@@ -127,6 +127,32 @@ npm_uses_workspaces() {
   [ -f "${dir}/package.json" ] && grep -q '"workspaces"' "${dir}/package.json"
 }
 
+# npm_root_install_scripts DIR
+# Print the lifecycle scripts in DIR/package.json that `npm ci` runs for the
+# project itself (preinstall, install, postinstall, prepublish, preprepare,
+# prepare, postprepare), space-separated, and exit 0 if there is at least one;
+# exit 1 if there are none. The setup action skips `npm ci` on a node_modules
+# cache hit, which would also skip these, and they can write files outside
+# node_modules (a `prepare` that runs tsc, generates code, or installs git
+# hooks). So a project with any of them is not given the node_modules cache.
+# A package.json that can't be parsed counts as "has scripts" (the safe side).
+npm_root_install_scripts() {
+  local dir="$1"
+  require_cmd node
+  require_file "${dir}/package.json"
+  # node reads the file itself (path via argv), so nothing from package.json
+  # is ever evaluated by the shell.
+  node -e '
+    const names = ["preinstall", "install", "postinstall", "prepublish", "preprepare", "prepare", "postprepare"];
+    let scripts;
+    try { scripts = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).scripts || {}; }
+    catch { console.log("(package.json could not be parsed)"); process.exit(0); }
+    const found = names.filter((n) => typeof scripts[n] === "string" && scripts[n].trim() !== "");
+    if (found.length === 0) process.exit(1);
+    console.log(found.join(" "));
+  ' "${dir}/package.json"
+}
+
 # python_deps_fingerprint DIR SOURCE_FILE EXTRAS
 # Print one SHA-256 that changes whenever anything deciding which Python
 # packages get installed changes: SOURCE_FILE (requirements.txt or

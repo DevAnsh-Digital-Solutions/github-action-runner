@@ -1,0 +1,218 @@
+#!/usr/bin/env node
+// tests/test_ci-result.mjs
+//
+// Unit tests for scripts/ci-result.mjs and the gate in
+// scripts/check-results.mjs. Run directly:
+//   node tests/test_ci-result.mjs
+
+import assert from 'node:assert/strict';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
+import { gate, upsertComment } from '../scripts/check-results.mjs';
+import { RESULT_MARKER, renderResult, row } from '../scripts/ci-result.mjs';
+
+let failures = 0;
+const queue = [];
+const test = (name, fn) => queue.push({ name, fn });
+
+const SCRIPT = fileURLToPath(new URL('../scripts/ci-result.mjs', import.meta.url));
+
+// All five checks on, each with the given job result.
+const allOn = (result = 'success', over = {}) => ({
+  lint: { enabled: true, result },
+  tests: { enabled: true, result },
+  coverage: { enabled: true, result },
+  dependencies: { enabled: true, result },
+  secrets: { enabled: true, result },
+  ...over,
+});
+// loadChecks()-shaped data with no parsed files.
+const noData = (checks) => Object.fromEntries(Object.entries(checks).map(([k, c]) => [k, { jobResult: c.enabled ? c.result : 'skipped', data: null }]));
+
+// --- gate ---
+
+test('gate: passes when every enabled check succeeded', () => {
+  assert.deepEqual(gate({ validate: 'success', checks: allOn() }), { passed: true, problems: [] });
+});
+
+test('gate: a failed check blocks and is named', () => {
+  const g = gate({ validate: 'success', checks: allOn('success', { lint: { enabled: true, result: 'failure' } }) });
+  assert.equal(g.passed, false);
+  assert.deepEqual(g.problems.map((p) => p.check), ['lint']);
+  assert.match(g.problems[0].text, /failed/);
+});
+
+test('gate: a disabled check is ignored, whatever its result', () => {
+  const g = gate({ validate: 'success', checks: allOn('success', { coverage: { enabled: false, result: 'skipped' } }) });
+  assert.equal(g.passed, true);
+});
+
+test('gate: an enabled check that was skipped blocks (it never ran)', () => {
+  const checks = allOn('success', {
+    tests: { enabled: true, result: 'failure' },
+    coverage: { enabled: true, result: 'skipped' },
+  });
+  const g = gate({ validate: 'success', checks });
+  assert.deepEqual(g.problems.map((p) => p.check), ['tests', 'coverage']);
+  assert.match(g.problems[1].text, /because Unit tests did not pass/);
+});
+
+test('gate: cancelled blocks', () => {
+  const g = gate({ validate: 'success', checks: allOn('success', { secrets: { enabled: true, result: 'cancelled' } }) });
+  assert.equal(g.passed, false);
+  assert.match(g.problems[0].text, /cancelled/);
+});
+
+test('gate: a failed validate-inputs blocks even with every check skipped', () => {
+  const g = gate({ validate: 'failure', checks: allOn('skipped') });
+  assert.equal(g.passed, false);
+  assert.equal(g.problems[0].check, 'validate');
+});
+
+test('gate: nothing enabled and valid inputs passes', () => {
+  const checks = Object.fromEntries(Object.keys(allOn()).map((k) => [k, { enabled: false, result: 'skipped' }]));
+  assert.equal(gate({ validate: 'success', checks }).passed, true);
+});
+
+test('gate: an empty or unknown result never counts as success', () => {
+  const g = gate({ validate: 'success', checks: allOn('success', { lint: { enabled: true, result: '' } }) });
+  assert.equal(g.passed, false);
+});
+
+// --- row and rendering ---
+
+test('row: turned-off, passing, and blocking rows', () => {
+  assert.deepEqual(row({ enabled: false, status: { state: 'skipped', text: '' } }), { icon: '➖', text: 'turned off' });
+  assert.deepEqual(row({ enabled: true, status: { state: 'warn', text: '2 low' }, hasData: true }), { icon: '⚠️', text: '2 low' });
+  const failingWithData = row({ enabled: true, status: { state: 'fail', text: '4 passed, 1 failed' }, problem: { text: 'failed' }, hasData: true });
+  assert.deepEqual(failingWithData, { icon: '❌', text: '4 passed, 1 failed' });
+  // Output looked fine but the job itself failed (e.g. an upload step broke).
+  const passDataJobFailed = row({ enabled: true, status: { state: 'pass', text: 'no findings' }, problem: { text: 'failed' }, hasData: true });
+  assert.equal(passDataJobFailed.icon, '❌');
+  assert.match(passDataJobFailed.text, /no findings — but the job failed/);
+  const noFile = row({ enabled: true, status: { state: 'skipped', text: 'not run' }, problem: { text: 'did not run (an earlier job failed)' }, hasData: false });
+  assert.deepEqual(noFile, { icon: '❌', text: 'did not run (an earlier job failed)' });
+});
+
+test('renderResult: all passing', () => {
+  const checks = allOn();
+  const r = renderResult({ validate: 'success', checks, data: noData(checks), meta: { sha: 'abcdef1234' } });
+  assert.equal(r.passed, true);
+  assert.ok(r.markdown.startsWith(RESULT_MARKER));
+  assert.match(r.markdown, /✅ CI Result: all 5 blocking check\(s\) passed/);
+  assert.match(r.markdown, /`abcdef1`/);
+  assert.match(r.markdown, /AI review is advisory/);
+});
+
+test('renderResult: failures counted against enabled checks only', () => {
+  const checks = allOn('success', {
+    lint: { enabled: true, result: 'failure' },
+    secrets: { enabled: false, result: 'skipped' },
+  });
+  const r = renderResult({ validate: 'success', checks, data: noData(checks) });
+  assert.equal(r.passed, false);
+  assert.match(r.markdown, /❌ CI Result: 1 of 4 blocking check\(s\) did not pass/);
+  assert.match(r.markdown, /\| Secret scan \| ➖ \| turned off \|/);
+  assert.match(r.markdown, /\| Lint \| ❌ \|/);
+});
+
+test('renderResult: validate-inputs failure explains that nothing ran', () => {
+  const checks = allOn('skipped');
+  const r = renderResult({ validate: 'failure', checks, data: noData(checks) });
+  assert.equal(r.passed, false);
+  assert.match(r.markdown, /Validate inputs result: failure/);
+});
+
+test('renderResult: no checks turned on', () => {
+  const checks = Object.fromEntries(Object.keys(allOn()).map((k) => [k, { enabled: false, result: 'skipped' }]));
+  const r = renderResult({ validate: 'success', checks, data: noData(checks) });
+  assert.equal(r.passed, true);
+  assert.match(r.markdown, /no checks are turned on/);
+});
+
+// --- CLI ---
+
+function runCli(env) {
+  const dir = mkdtempSync(join(tmpdir(), 'ci-result-'));
+  const outFile = join(dir, 'gh-output');
+  writeFileSync(outFile, '');
+  const base = {
+    PATH: process.env.PATH, OUTPUT_DIR: join(dir, 'out'), GITHUB_OUTPUT: outFile, COVERAGE_THRESHOLD: '80', VALIDATE_RESULT: 'success',
+    LINT_ENABLED: 'true', LINT_RESULT: 'success',
+    UNIT_TEST_ENABLED: 'true', UNIT_TEST_RESULT: 'success',
+    COVERAGE_ENABLED: 'true', COVERAGE_RESULT: 'success',
+    DEPENDENCY_SCAN_ENABLED: 'true', DEPENDENCY_SCAN_RESULT: 'success',
+    SECRET_SCAN_ENABLED: 'true', SECRET_SCAN_RESULT: 'success',
+  };
+  const r = spawnSync(process.execPath, [SCRIPT, 'render'], { env: { ...base, ...env(dir) }, encoding: 'utf8' });
+  return { ...r, dir, output: readFileSync(outFile, 'utf8') };
+}
+
+test('CLI render: writes the table and passed=true, exits 0', () => {
+  const r = runCli(() => ({}));
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.output, /passed=true/);
+  assert.match(readFileSync(join(r.dir, 'out', 'ci-result.md'), 'utf8'), /all 5 blocking/);
+});
+
+test('CLI render: a failure gives passed=false but still exits 0 (the action enforces)', () => {
+  const r = runCli(() => ({ UNIT_TEST_RESULT: 'failure', COVERAGE_RESULT: 'skipped' }));
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.output, /passed=false/);
+  assert.match(r.stdout, /::error::Unit tests: failed/);
+});
+
+test('CLI render: uses parsed output for detail when present', () => {
+  const r = runCli((dir) => {
+    const testsDir = join(dir, 'tests');
+    mkdirSync(testsDir);
+    writeFileSync(join(testsDir, 'pytest-results.xml'), '<testsuite tests="3" failures="1" errors="0" skipped="0"><testcase name="a"/><testcase name="b"/><testcase name="c"><failure message="boom"/></testcase></testsuite>');
+    return { UNIT_TEST_RESULT: 'failure', COVERAGE_RESULT: 'skipped', UNIT_TEST_DIR: testsDir };
+  });
+  const md = readFileSync(join(r.dir, 'out', 'ci-result.md'), 'utf8');
+  assert.match(md, /\| Unit tests \| ❌ \| 2 passed, 1 failed/);
+});
+
+test('CLI render: a bad enable flag is a hard error', () => {
+  const r = runCli(() => ({ LINT_ENABLED: 'yes' }));
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /LINT_ENABLED must be 'true' or 'false'/);
+});
+
+// --- comment marker ---
+
+test('upsertComment: requires a marker and only edits its own marked comment', async () => {
+  await assert.rejects(upsertComment('x', { repo: 'o/r', prNumber: '1', token: 't' }), /marker/);
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push(init.method);
+    const body = init.method === 'GET'
+      ? [{ id: 3, body: '<!-- central-ci-llm-review -->', user: { login: 'github-actions[bot]' } }]
+      : { id: 8 };
+    return { ok: true, status: 200, text: async () => JSON.stringify(body) };
+  };
+  // The AI review's comment must not be overwritten by the CI Result one.
+  const r = await upsertComment(`${RESULT_MARKER}\nx`, { marker: RESULT_MARKER, repo: 'o/r', prNumber: '1', token: 't', fetchImpl });
+  assert.equal(r.action, 'created');
+  assert.deepEqual(calls, ['GET', 'POST']);
+});
+
+for (const { name, fn } of queue) {
+  try {
+    await fn();
+    console.log(`PASS: ${name}`);
+  } catch (err) {
+    failures += 1;
+    console.log(`FAIL: ${name}`);
+    console.log(`  ${err.message}`);
+  }
+}
+
+if (failures > 0) {
+  console.log(`\n${failures} test(s) failed`);
+  process.exit(1);
+}
+console.log(`\nAll ${queue.length} tests passed`);

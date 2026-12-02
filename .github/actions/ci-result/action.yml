@@ -1,0 +1,195 @@
+# .github/actions/ci-result/action.yml
+#
+# What: The "CI Result" job's action. Runs last, after every check job, and
+#       produces ONE result for the whole run:
+#         - one table in the job summary with every check's outcome and its
+#           key numbers (findings, test counts, coverage %, vulnerabilities),
+#           read from the files the checks uploaded;
+#         - optionally the same table as a PR comment, created once and
+#           updated on each push (input post_comment, default off);
+#         - a pass/fail: it fails when any turned-on check did not succeed.
+#       A repo can then require just this one status check in its branch
+#       protection instead of one per check.
+#       The pass/fail comes from the check jobs' results only. The uploaded
+#       files only add detail, so a missing or unreadable file never changes
+#       the outcome. The advisory AI review is not part of it.
+# Languages: language-agnostic (it reads job results and the checks' standard
+#       output files), so it works for every language the checks support.
+# Needs: node (preinstalled on GitHub-hosted runners); each check job's result
+#       and whether it was turned on; with post_comment, a job token with
+#       pull-requests: write. No checkout and no secrets.
+# Exits non-zero on: any turned-on check that failed, was cancelled, or did
+#       not run (e.g. coverage after failing tests); a failed validate-inputs
+#       job; an invalid input. A comment that cannot be posted (fork PR,
+#       read-only token) is only a warning: the table is in the job summary.
+name: CI Result
+description: Combines every check's outcome into one summary table and one pass/fail status.
+
+inputs:
+  validate_result:
+    description: "Result of the validate-inputs job (success, failure, cancelled, skipped)."
+    required: true
+  lint_enabled:
+    description: "'true' when the lint check is turned on."
+    required: true
+  lint_result:
+    description: "Result of the lint job."
+    required: true
+  unit_test_enabled:
+    description: "'true' when the unit-test check is turned on."
+    required: true
+  unit_test_result:
+    description: "Result of the unit-test job."
+    required: true
+  coverage_enabled:
+    description: "'true' when the coverage check is turned on."
+    required: true
+  coverage_result:
+    description: "Result of the coverage job."
+    required: true
+  dependency_scan_enabled:
+    description: "'true' when the dependency-scan check is turned on."
+    required: true
+  dependency_scan_result:
+    description: "Result of the dependency-scan job."
+    required: true
+  secret_scan_enabled:
+    description: "'true' when the secret-scan check is turned on."
+    required: true
+  secret_scan_result:
+    description: "Result of the secret-scan job."
+    required: true
+  coverage_threshold:
+    description: "The coverage threshold the coverage job enforced (shown in the table)."
+    required: false
+    default: '80'
+  post_comment:
+    description: "'true' also posts the table as a PR comment (pull requests only), updated on each push. Default 'false'."
+    required: false
+    default: 'false'
+  github_token:
+    description: "Token used to post the PR comment. Needs pull-requests: write."
+    required: false
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - name: Validate inputs
+      shell: bash
+      env:
+        POST_COMMENT: ${{ inputs.post_comment }}
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
+        source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
+        case "${POST_COMMENT}" in
+          true|false) ;;
+          *) die "invalid post_comment '${POST_COMMENT}'. Expected 'true' or 'false'." ;;
+        esac
+        require_cmd node "it builds the result table; it is preinstalled on GitHub-hosted runners"
+
+    # Each download is continue-on-error and skipped for checks that did not
+    # run: a crashed check uploads nothing, and the table then says "no
+    # output" for it. The pass/fail never depends on these files.
+    - name: Download lint results
+      if: inputs.lint_result != 'skipped'
+      continue-on-error: true
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        name: lint-sarif
+        path: ${{ runner.temp }}/ci-result/lint
+
+    - name: Download unit-test results
+      if: inputs.unit_test_result != 'skipped'
+      continue-on-error: true
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        name: unit-test-results
+        path: ${{ runner.temp }}/ci-result/tests
+
+    - name: Download coverage report
+      if: inputs.coverage_result != 'skipped'
+      continue-on-error: true
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        name: coverage-report
+        path: ${{ runner.temp }}/ci-result/coverage
+
+    - name: Download dependency-scan results
+      if: inputs.dependency_scan_result != 'skipped'
+      continue-on-error: true
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        name: dependency-scan-results
+        path: ${{ runner.temp }}/ci-result/deps
+
+    - name: Download secret-scan results
+      # The --redact'ed SARIF; only its finding count is shown here.
+      if: inputs.secret_scan_result != 'skipped'
+      continue-on-error: true
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        name: secret-scan-sarif
+        path: ${{ runner.temp }}/ci-result/secrets
+
+    - name: Build the result table
+      id: render
+      shell: bash
+      env:
+        OUTPUT_DIR: ${{ runner.temp }}/ci-result/out
+        COVERAGE_THRESHOLD: ${{ inputs.coverage_threshold }}
+        VALIDATE_RESULT: ${{ inputs.validate_result }}
+        LINT_ENABLED: ${{ inputs.lint_enabled }}
+        LINT_RESULT: ${{ inputs.lint_result }}
+        LINT_DIR: ${{ runner.temp }}/ci-result/lint
+        UNIT_TEST_ENABLED: ${{ inputs.unit_test_enabled }}
+        UNIT_TEST_RESULT: ${{ inputs.unit_test_result }}
+        UNIT_TEST_DIR: ${{ runner.temp }}/ci-result/tests
+        COVERAGE_ENABLED: ${{ inputs.coverage_enabled }}
+        COVERAGE_RESULT: ${{ inputs.coverage_result }}
+        COVERAGE_DIR: ${{ runner.temp }}/ci-result/coverage
+        DEPENDENCY_SCAN_ENABLED: ${{ inputs.dependency_scan_enabled }}
+        DEPENDENCY_SCAN_RESULT: ${{ inputs.dependency_scan_result }}
+        DEPENDENCY_SCAN_DIR: ${{ runner.temp }}/ci-result/deps
+        SECRET_SCAN_ENABLED: ${{ inputs.secret_scan_enabled }}
+        SECRET_SCAN_RESULT: ${{ inputs.secret_scan_result }}
+        SECRET_SCAN_DIR: ${{ runner.temp }}/ci-result/secrets
+        HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      run: |
+        set -euo pipefail
+        # Writes passed=true|false to GITHUB_OUTPUT and always exits 0 on a
+        # real result, so the summary and comment below are written before
+        # the last step enforces it. A non-zero exit here is a broken input.
+        node "${GITHUB_ACTION_PATH}/../../../scripts/ci-result.mjs" render
+        cat "${OUTPUT_DIR}/ci-result.md" >> "${GITHUB_STEP_SUMMARY}"
+
+    - name: Post the PR comment
+      if: inputs.post_comment == 'true'
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github_token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        RESULT_FILE: ${{ runner.temp }}/ci-result/out/ci-result.md
+      run: |
+        set -euo pipefail
+        # Pushes and nightly runs have no PR to comment on: say so instead of
+        # silently doing nothing.
+        if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
+          echo "::notice::CI Result comment skipped: comments are posted on pull_request runs only (this run is '${GITHUB_EVENT_NAME}')."
+          exit 0
+        fi
+        node "${GITHUB_ACTION_PATH}/../../../scripts/ci-result.mjs" post "${RESULT_FILE}"
+
+    - name: Enforce the result
+      shell: bash
+      env:
+        PASSED: ${{ steps.render.outputs.passed }}
+      run: |
+        set -euo pipefail
+        # The render step already printed one ::error:: per blocking check.
+        if [ "${PASSED}" != "true" ]; then
+          echo "::error::CI Result failed: at least one turned-on check did not pass. See the table in this job's summary."
+          exit 1
+        fi
+        echo "CI Result passed: every turned-on check passed."

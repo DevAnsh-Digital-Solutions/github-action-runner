@@ -6,6 +6,46 @@ tag `v1` points at the latest `v1.x.y` (see
 
 ---
 
+## v1.3.0 — not released yet (test version `v1.3.0-rc.1`)
+
+Phase 2 of the improvement plan: one combined result, and no AI spend on
+PRs with nothing to review. Builds on `v1.2.0-rc.1`. Additive: one new input
+with a default, and one new job that needs only permissions consumers
+already grant (`contents: read`, `pull-requests: write`).
+
+- **CI Result job** (always on). Runs last, after every check, even when
+  checks failed. Writes one table to its job summary with every check's
+  outcome and key numbers (findings, test counts, coverage %, vulnerable
+  packages), and **fails when any turned-on check did not pass**: failed,
+  cancelled, or never ran (e.g. coverage skipped because tests failed). The
+  decision uses the jobs' results only; the parsed files only add detail.
+  The advisory AI review is not part of it. Repos can now require this one
+  status check instead of one per check.
+- **`enable_summary_comment`** (default `false`): also posts the CI Result
+  table as one PR comment, edited on each push.
+- **AI review skips the model call** when every file a PR changes matches
+  `llm_exclude_paths`, e.g. a lockfile-only Dependabot bump. The comment
+  then says there was nothing to review, lists those files, and still shows
+  the check results.
+- **More generated files excluded from the AI review by default:** `uv.lock`,
+  `*.g.dart`, `*.freezed.dart`, `*_pb2.py`, `*_pb2.pyi`, `*.snap`,
+  `**/__generated__/**`.
+- **Fix from the Phase 1 review:** `node_modules` is no longer cached for
+  npm projects whose `package.json` has its own install scripts (`prepare`,
+  `postinstall`, …). A cache hit skips `npm ci` and so skipped those scripts,
+  which can create files outside `node_modules` (a `prepare` that runs
+  `tsc`, generated code, git hooks). Such projects still get npm's download
+  cache. New helper `npm_root_install_scripts` in `scripts/lib.sh`.
+- The check-result parsing that the AI review used moved to a shared
+  `scripts/check-results.mjs`, used by both the AI review and the new
+  `scripts/ci-result.mjs`. New tests: `tests/test_ci-result.mjs` (18),
+  4 more in `tests/test_llm-review.mjs`, 6 more in `tests/test_lib.sh`.
+- `self-check` now also runs every helper-script test suite.
+- Starter templates suggest requiring `pr-checks / CI Result` in branch
+  protection.
+
+---
+
 ## v1.2.0 — not released yet (test version `v1.2.0-rc.1`)
 
 Phase 1 of the improvement plan: faster runs and an easier start. Builds on

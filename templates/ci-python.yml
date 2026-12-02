@@ -8,6 +8,10 @@
 #   - push to main:        secret scan again (catches a secret pushed without a PR)
 #   - every night:         dependency scan (catches newly published advisories)
 #
+# Branch protection: require just one status check, "pr-checks / CI Result".
+# It fails whenever any check above fails, so turning checks on or off later
+# needs no change to your branch rules.
+#
 # Your repo must be private or internal and in the same org; public repos
 # can't call this workflow.
 name: CI

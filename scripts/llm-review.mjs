@@ -31,15 +31,20 @@
 // provider down, unparseable reply). Findings never change the exit code:
 // this check is advisory.
 
-import { existsSync, readFileSync, readdirSync, statSync, writeFileSync, mkdirSync } from 'node:fs';
+import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { callModel, checkToken, resolveConfig, scrub } from './llm-client.mjs';
-import { extractResults } from './summarize-sarif.mjs';
-import { parseJunit } from './summarize-junit.mjs';
-import { buildResult, parseCoverageText } from './parse-coverage.mjs';
-import { extractFindings } from './parse-osv-results.mjs';
+import {
+  CHECK_TITLES, STATE_ICON, cell, checkStatuses, loadChecks, sanitize, upsertComment,
+} from './check-results.mjs';
+
+// Re-exported so existing callers and tests keep importing them from here.
+export {
+  summarizeLint, parseTestJson, summarizeTests, perFileCoverage, summarizeCoverage,
+  summarizeDependencies, summarizeSecrets, sanitize, checkStatuses,
+} from './check-results.mjs';
 
 export const MARKER = '<!-- central-ci-llm-review -->';
 export const SEVERITIES = ['high', 'medium', 'low', 'info'];
@@ -49,157 +54,8 @@ export const SECTION_TITLES = {
 };
 // Which check rows each review section explains (code review has none).
 const SECTION_CHECKS = { lint: ['lint'], tests: ['tests'], coverage: ['coverage'], security: ['dependencies', 'secrets'], code: [] };
-const CHECK_TITLES = { lint: 'Lint', tests: 'Unit tests', coverage: 'Coverage', dependencies: 'Dependency scan', secrets: 'Secret scan' };
 const SEVERITY_BADGE = { high: '🔴 **High**', medium: '🟠 **Medium**', low: '🟡 **Low**', info: '🔵 **Info**' };
 const COMMENT_LIMIT = 60000; // GitHub rejects comments over 65,536 characters
-
-// ---------------------------------------------------------------------------
-// Check outputs -> compact facts
-// ---------------------------------------------------------------------------
-
-const stripAnsi = (s) => String(s ?? '').replace(/\u001b\[[0-9;]*m/g, '');
-
-function shorten(text, max) {
-  const t = stripAnsi(text).replace(/\r/g, '').trim();
-  return t.length > max ? `${t.slice(0, max - 1)}…` : t;
-}
-
-// summarizeLint(sarifText, {workspace, maxItems}) -> {total, errors, warnings, findings}
-export function summarizeLint(sarifText, { workspace = process.env.GITHUB_WORKSPACE, maxItems = 40 } = {}) {
-  const all = extractResults(JSON.parse(sarifText), { workspace });
-  const rank = { error: 0, warning: 1 };
-  const sorted = [...all].sort((a, b) => (rank[a.level] ?? 2) - (rank[b.level] ?? 2));
-  return {
-    total: all.length,
-    errors: all.filter((r) => r.level === 'error').length,
-    warnings: all.filter((r) => r.level === 'warning').length,
-    findings: sorted.slice(0, maxItems).map((r) => ({
-      rule: r.ruleId, level: r.level, file: r.file, line: r.line, message: shorten(r.message, 300),
-    })),
-  };
-}
-
-// parseTestJson(json) -> same shape as summarize-junit's parseJunit. Handles
-// the Jest report format, which Vitest's `json` reporter also writes.
-export function parseTestJson(json) {
-  if (!json || typeof json !== 'object' || typeof json.numTotalTests !== 'number') {
-    throw new Error('no numTotalTests key — this does not look like a Jest/Vitest JSON report');
-  }
-  const failures = [];
-  for (const suite of json.testResults ?? []) {
-    const cases = suite.assertionResults ?? [];
-    for (const c of cases) {
-      if (c.status === 'failed') {
-        failures.push({ name: c.fullName ?? c.title ?? '(unnamed test)', message: shorten((c.failureMessages ?? [])[0] ?? '(no message)', 400) });
-      }
-    }
-    // A suite that failed to run at all (syntax/import error) has no cases.
-    if (suite.status === 'failed' && cases.length === 0) {
-      failures.push({ name: suite.name ?? '(unnamed suite)', message: shorten(suite.message ?? 'test suite failed to run', 400) });
-    }
-  }
-  return {
-    total: json.numTotalTests,
-    passed: json.numPassedTests ?? 0,
-    failed: json.numFailedTests ?? 0,
-    skipped: (json.numPendingTests ?? 0) + (json.numTodoTests ?? 0),
-    failures,
-  };
-}
-
-// summarizeTests(text, fileName, {maxItems}) -> {total, passed, failed, skipped, failures}
-export function summarizeTests(text, fileName, { maxItems = 25 } = {}) {
-  const r = fileName.endsWith('.xml') ? parseJunit(text) : parseTestJson(JSON.parse(text));
-  return {
-    total: r.total, passed: r.passed, failed: r.failed, skipped: r.skipped,
-    failures: r.failures.slice(0, maxItems).map((f) => ({ name: shorten(f.name, 200), message: shorten(f.message, 400) })),
-  };
-}
-
-// perFileCoverage(text) -> [{file, pct}] for lcov, Istanbul json-summary or
-// Cobertura. Best effort: this only refines the review, so a parse problem
-// yields [] rather than an error.
-export function perFileCoverage(text) {
-  try {
-    const out = [];
-    if (text.trimStart().startsWith('<')) {
-      for (const m of text.matchAll(/<class\b[^>]*>/g)) {
-        const file = m[0].match(/\sfilename="([^"]*)"/)?.[1];
-        const rate = m[0].match(/\sline-rate="([^"]*)"/)?.[1];
-        if (file && rate !== undefined && !Number.isNaN(Number(rate))) out.push({ file, pct: Math.round(Number(rate) * 10000) / 100 });
-      }
-      return out;
-    }
-    if (text.trimStart().startsWith('{')) {
-      for (const [file, v] of Object.entries(JSON.parse(text))) {
-        if (file !== 'total' && typeof v?.lines?.pct === 'number') out.push({ file, pct: v.lines.pct });
-      }
-      return out;
-    }
-    let file = null;
-    let found = 0;
-    for (const raw of text.split('\n')) {
-      const line = raw.trim();
-      if (line.startsWith('SF:')) { file = line.slice(3); found = 0; }
-      else if (line.startsWith('LF:')) found = Number(line.slice(3));
-      else if (line.startsWith('LH:') && file && found > 0) out.push({ file, pct: Math.round((Number(line.slice(3)) / found) * 10000) / 100 });
-    }
-    return out;
-  } catch {
-    return [];
-  }
-}
-
-const normPath = (p) => String(p).replace(/\\/g, '/').replace(/^\.\//, '');
-const samePath = (a, b) => a === b || a.endsWith(`/${b}`) || b.endsWith(`/${a}`);
-
-// summarizeCoverage(text, threshold, {changedFiles, maxFiles}) ->
-//   {lines, branches, functions, threshold, passed, lowFiles}
-// lowFiles: the lowest-covered files, preferring ones this PR touched.
-export function summarizeCoverage(text, threshold, { changedFiles = [], maxFiles = 10, workspace = process.env.GITHUB_WORKSPACE } = {}) {
-  const result = buildResult(parseCoverageText(text), threshold);
-  // lcov and Istanbul write absolute paths; make them repo-relative so they
-  // match the diff and read cleanly in the comment.
-  const root = workspace ? `${normPath(workspace).replace(/\/+$/, '')}/` : null;
-  const rel = (p) => (root && normPath(p).startsWith(root) ? normPath(p).slice(root.length) : normPath(p));
-  const files = perFileCoverage(text).map((f) => ({ file: rel(f.file), pct: f.pct }));
-  const changed = changedFiles.map(normPath);
-  const touched = files.filter((f) => changed.some((c) => samePath(f.file, c)));
-  const pool = (touched.length > 0 ? touched : files).filter((f) => f.pct < 100);
-  pool.sort((a, b) => a.pct - b.pct);
-  return {
-    lines: result.lines, branches: result.branches, functions: result.functions,
-    threshold: result.threshold, passed: result.passed,
-    lowFiles: pool.slice(0, maxFiles),
-    lowFilesAreChangedOnly: touched.length > 0,
-  };
-}
-
-const DEP_SEVERITIES = ['CRITICAL', 'HIGH', 'MEDIUM', 'LOW', 'UNKNOWN'];
-
-// summarizeDependencies(osvJsonText, {maxItems}) -> {total, counts, findings}
-// From osv-scanner's JSON (the same file the dependency-scan check gates on),
-// merged per vulnerability, highest severity first.
-export function summarizeDependencies(osvText, { maxItems = 25 } = {}) {
-  const all = extractFindings(JSON.parse(osvText));
-  const counts = Object.fromEntries(DEP_SEVERITIES.map((s) => [s, all.filter((f) => f.severity === s).length]));
-  return {
-    total: all.length,
-    counts,
-    findings: all.slice(0, maxItems).map((f) => ({
-      severity: f.severity, package: f.package, installed: f.version, advisory: f.id, fixedIn: f.fixedIn ?? null,
-    })),
-  };
-}
-
-// summarizeSecrets(sarifText, {workspace, maxItems}) -> {total, findings}
-// Rule, file and line only. The finding's message is dropped on purpose: even
-// with gitleaks --redact it describes the match, and nothing about a secret's
-// value may reach the model or the PR comment.
-export function summarizeSecrets(sarifText, { workspace = process.env.GITHUB_WORKSPACE, maxItems = 25 } = {}) {
-  const all = extractResults(JSON.parse(sarifText), { workspace });
-  return { total: all.length, findings: all.slice(0, maxItems).map((r) => ({ rule: r.ruleId, file: r.file, line: r.line })) };
-}
 
 // ---------------------------------------------------------------------------
 // Diff handling
@@ -401,74 +257,45 @@ export function validateReview(obj, { maxFindings }) {
 // Rendering
 // ---------------------------------------------------------------------------
 
-// sanitize(text) -> text that is safe to post: HTML escaped, @mentions
-// defused, and markdown link/image targets dropped (so a manipulated model
-// can't make the comment fetch or advertise an attacker URL).
-export function sanitize(text) {
-  return String(text ?? '')
-    .replace(/!?\[([^\]]*)\]\([^)]*\)/g, '$1')
-    .replace(/&/g, '&amp;')
-    .replace(/</g, '&lt;')
-    .replace(/>/g, '&gt;')
-    .replace(/@(?=[A-Za-z0-9])/g, '@​')
-    .replace(/\r/g, '');
-}
-
-const cell = (text) => sanitize(text).replace(/\|/g, '\\|').replace(/\n/g, ' ');
 const indent = (text) => text.split('\n').map((l) => `  ${l}`).join('\n');
 
-// checkStatuses(checks) -> {lint, tests, coverage, dependencies, secrets}, each
-// {state, text}. state: pass | warn | fail | skipped | nodata. Derived from the
-// real outputs, never from the model.
-export function checkStatuses(checks) {
-  const out = {};
-  const job = (c) => c.jobResult;
-  const noData = (c) => (job(c) === 'skipped'
-    ? { state: 'skipped', text: 'not run (disabled, or skipped because an earlier job failed)' }
-    : { state: job(c) === 'success' ? 'warn' : 'fail', text: `no output available (job result: ${job(c) || 'unknown'}) — see that job's log` });
-
-  const l = checks.lint;
-  if (l.data) {
-    const detail = l.data.total === 0 ? 'no findings' : `${l.data.total} finding(s): ${l.data.errors} error, ${l.data.warnings} warning`;
-    out.lint = { state: l.data.total === 0 ? 'pass' : (job(l) === 'failure' || l.data.errors > 0 ? 'fail' : 'warn'), text: detail };
-  } else out.lint = noData(l);
-
-  const t = checks.tests;
-  if (t.data) {
-    out.tests = {
-      state: t.data.failed > 0 || job(t) === 'failure' ? 'fail' : 'pass',
-      text: `${t.data.passed} passed, ${t.data.failed} failed, ${t.data.skipped} skipped (${t.data.total} total)`,
-    };
-  } else out.tests = noData(t);
-
-  const c = checks.coverage;
-  if (c.data) {
-    out.coverage = {
-      state: c.data.passed ? 'pass' : 'fail',
-      text: `${c.data.lines.pct}% lines vs ${c.data.threshold}% required`,
-    };
-  } else out.coverage = noData(c);
-
-  const notRun = { jobResult: 'skipped', data: null };
-  const d = checks.dependencies ?? notRun;
-  if (d.data) {
-    const parts = DEP_SEVERITIES.filter((s) => d.data.counts[s] > 0).map((s) => `${d.data.counts[s]} ${s.toLowerCase()}`).join(', ');
-    out.dependencies = d.data.total === 0
-      ? { state: 'pass', text: 'no known vulnerabilities' }
-      // Below-threshold findings don't fail the scan job: show them as a warning.
-      : { state: job(d) === 'failure' ? 'fail' : 'warn', text: `${d.data.total} vulnerable finding(s): ${parts}` };
-  } else out.dependencies = noData(d);
-
-  const s = checks.secrets ?? notRun;
-  if (s.data) {
-    out.secrets = s.data.total === 0
-      ? { state: 'pass', text: 'no secrets found' }
-      : { state: 'fail', text: `${s.data.total} possible secret(s) found (values hidden)` };
-  } else out.secrets = noData(s);
-  return out;
+// checkTable(statuses) -> markdown lines of the per-check status table.
+function checkTable(statuses) {
+  const rows = ['| Check | Result | Details |', '|---|---|---|'];
+  for (const key of Object.keys(CHECK_TITLES)) {
+    const s = statuses[key];
+    rows.push(`| ${CHECK_TITLES[key]} | ${STATE_ICON[s.state]} | ${cell(s.text)} |`);
+  }
+  return rows;
 }
 
-const STATE_ICON = { pass: '✅', warn: '⚠️', fail: '❌', skipped: '➖', nodata: '❓' };
+// onlyExcludedFiles(diff) -> true when the PR changed files but every one of
+// them is on the exclude list (lockfiles, generated code). There is nothing
+// for the model to read then, so the review skips the paid model call.
+export function onlyExcludedFiles(diff) {
+  return diff.files.length > 0 && diff.excludedFiles.length === diff.files.length;
+}
+
+// renderNothingToReview({checks, diff, meta}) -> the PR comment body when
+// onlyExcludedFiles() is true: no model call, just the check table and the
+// list of excluded files, so the comment still says why there is no review.
+export function renderNothingToReview({ checks, diff, meta, maxListed = 20 }) {
+  const statuses = checkStatuses(checks);
+  // An empty review: the verdict then follows the real check results only.
+  const empty = { sections: Object.fromEntries(SECTION_KEYS.map((k) => [k, { items: [] }])) };
+  const v = verdict(statuses, empty);
+  const listed = diff.excludedFiles.slice(0, maxListed).map((f) => `- \`${f.replace(/`/g, '')}\``);
+  const more = diff.excludedFiles.length > maxListed ? [`- …and ${diff.excludedFiles.length - maxListed} more`] : [];
+  const lines = [
+    MARKER, '## 🤖 AI review', '_Advisory only — this never blocks a merge._', '',
+    `**Verdict: ${v.icon} ${v.text}** — from the check results only`, '',
+    '> Nothing for the AI to review: every file this PR changes is on the review exclude list (`llm_exclude_paths`: lockfiles, generated or build output), so no model was called.',
+    '', ...checkTable(statuses),
+    '', `<details><summary>Excluded file(s) (${diff.excludedFiles.length})</summary>`, '', ...listed, ...more, '', '</details>',
+    '', '---', `<sub>Commit \`${(meta.sha ?? 'unknown').slice(0, 7)}\` · no model call · a new push regenerates this comment.</sub>`,
+  ];
+  return lines.join('\n');
+}
 
 // verdict(statuses, review) -> {icon, text, counts}
 export function verdict(statuses, review) {
@@ -502,11 +329,7 @@ export function renderMarkdown({ review, checks, diff, meta }) {
   const counts = SEVERITIES.filter((s) => v.counts[s] > 0).map((s) => `${v.counts[s]} ${s}`).join(' · ');
   lines.push(`**Verdict: ${v.icon} ${v.text}**${counts ? ` — ${counts}` : ''}`);
   if (review.summary) lines.push('', ...sanitize(review.summary).split('\n').map((l) => `> ${l}`));
-  lines.push('', '| Check | Result | Details |', '|---|---|---|');
-  for (const key of Object.keys(CHECK_TITLES)) {
-    const s = statuses[key];
-    lines.push(`| ${CHECK_TITLES[key]} | ${STATE_ICON[s.state]} | ${cell(s.text)} |`);
-  }
+  lines.push('', ...checkTable(statuses));
 
   SECTION_KEYS.forEach((key, i) => {
     const section = review.sections[key];
@@ -547,39 +370,12 @@ export function renderMarkdown({ review, checks, diff, meta }) {
   return md;
 }
 
-// ---------------------------------------------------------------------------
-// Posting the comment
-// ---------------------------------------------------------------------------
-
 // postComment(markdown, {repo, prNumber, token, apiUrl, fetchImpl}) ->
-//   {action: 'created'|'updated', id}. Throws on API failure; the CLI turns
-// that into a warning, because the review is still in the job summary.
-export async function postComment(markdown, { repo, prNumber, token, apiUrl = 'https://api.github.com', fetchImpl = globalThis.fetch }) {
-  const headers = {
-    authorization: `Bearer ${token}`,
-    accept: 'application/vnd.github+json',
-    'x-github-api-version': '2022-11-28',
-    'content-type': 'application/json',
-  };
-  const call = async (method, path, body) => {
-    const res = await fetchImpl(`${apiUrl}${path}`, { method, headers, body: body ? JSON.stringify(body) : undefined, signal: AbortSignal.timeout(30000) });
-    const text = await res.text();
-    if (!res.ok) throw new Error(`GitHub API ${method} ${path} returned HTTP ${res.status}: ${scrub(text, token).slice(0, 200)}`);
-    return text ? JSON.parse(text) : null;
-  };
-  let existing = null;
-  for (let page = 1; page <= 10 && !existing; page += 1) {
-    const comments = await call('GET', `/repos/${repo}/issues/${prNumber}/comments?per_page=100&page=${page}`);
-    // Only our own bot's comment: a human quoting the marker must not be edited.
-    existing = comments.find((c) => c.body?.includes(MARKER) && c.user?.login === 'github-actions[bot]') ?? null;
-    if (comments.length < 100) break;
-  }
-  if (existing) {
-    await call('PATCH', `/repos/${repo}/issues/comments/${existing.id}`, { body: markdown });
-    return { action: 'updated', id: existing.id };
-  }
-  const created = await call('POST', `/repos/${repo}/issues/${prNumber}/comments`, { body: markdown });
-  return { action: 'created', id: created.id };
+//   {action: 'created'|'updated', id}: creates or edits the one AI review
+// comment (found by MARKER). Throws on API failure; the CLI turns that into a
+// warning, because the review is still in the job summary.
+export function postComment(markdown, options) {
+  return upsertComment(markdown, { ...options, marker: MARKER });
 }
 
 // ---------------------------------------------------------------------------
@@ -628,32 +424,6 @@ async function runPreflight() {
   console.log(`Provider '${config.provider}', model '${config.model}', base URL ${config.baseUrl}.`);
 }
 
-// firstExisting(dir, names) -> {path, name} | null
-function firstExisting(dir, names) {
-  if (!dir || !existsSync(dir)) return null;
-  for (const name of names) {
-    const path = join(dir, name);
-    if (existsSync(path) && statSync(path).isFile()) return { path, name };
-  }
-  return null;
-}
-
-function findSarif(dir) {
-  if (!dir || !existsSync(dir)) return null;
-  const f = readdirSync(dir).find((n) => n.endsWith('.sarif'));
-  return f ? { path: join(dir, f), name: f } : null;
-}
-
-// loadCheck(label, jobResult, file, parse) -> {jobResult, data, error}
-function loadCheck(jobResult, file, parse) {
-  if (!file) return { jobResult, data: null, error: null };
-  try {
-    return { jobResult, data: parse(readFileSync(file.path, 'utf8'), file.name), error: null };
-  } catch (e) {
-    return { jobResult, data: null, error: `could not parse ${file.name}: ${e.message}` };
-  }
-}
-
 async function runReview() {
   const config = configFromEnv();
   if (!config.token) fail('AI_TOKEN is not set (the preflight job should have caught this).');
@@ -671,16 +441,41 @@ async function runReview() {
   const excludeGlobs = (process.env.LLM_EXCLUDE_PATHS ?? '').split(/[\n,]/).map((s) => s.trim()).filter(Boolean);
   const diff = prepareDiff(readFileSync(diffFile, 'utf8'), { excludeGlobs, maxBytes });
 
-  const checks = {
-    lint: loadCheck(process.env.LINT_RESULT, findSarif(process.env.LINT_DIR), (t) => summarizeLint(t)),
-    tests: loadCheck(process.env.UNIT_TEST_RESULT, firstExisting(process.env.TEST_DIR, ['jest-results.json', 'vitest-results.json', 'pytest-results.xml']), (t, n) => summarizeTests(t, n)),
-    coverage: loadCheck(process.env.COVERAGE_RESULT, firstExisting(process.env.COVERAGE_DIR, ['lcov.info', 'coverage-summary.json', 'coverage.xml']), (t) => summarizeCoverage(t, threshold, { changedFiles: diff.files })),
-    dependencies: loadCheck(process.env.DEPENDENCY_SCAN_RESULT, firstExisting(process.env.DEPS_DIR, ['osv-results.json']), (t) => summarizeDependencies(t)),
-    secrets: loadCheck(process.env.SECRET_SCAN_RESULT, findSarif(process.env.SECRETS_DIR), (t) => summarizeSecrets(t)),
-  };
+  const checks = loadChecks({
+    results: {
+      lint: process.env.LINT_RESULT,
+      tests: process.env.UNIT_TEST_RESULT,
+      coverage: process.env.COVERAGE_RESULT,
+      dependencies: process.env.DEPENDENCY_SCAN_RESULT,
+      secrets: process.env.SECRET_SCAN_RESULT,
+    },
+    dirs: {
+      lint: process.env.LINT_DIR,
+      tests: process.env.TEST_DIR,
+      coverage: process.env.COVERAGE_DIR,
+      dependencies: process.env.DEPS_DIR,
+      secrets: process.env.SECRETS_DIR,
+    },
+    threshold,
+    changedFiles: diff.files,
+  });
   for (const [name, c] of Object.entries(checks)) {
     if (c.error) console.log(`::warning::${name}: ${c.error}`);
   }
+  const meta = {
+    sha: process.env.HEAD_SHA, model: config.model, provider: config.provider,
+    repo: process.env.GITHUB_REPOSITORY, serverUrl: process.env.GITHUB_SERVER_URL,
+  };
+  mkdirSync(outDir, { recursive: true });
+
+  if (onlyExcludedFiles(diff)) {
+    const markdown = renderNothingToReview({ checks, diff, meta });
+    writeFileSync(join(outDir, 'llm-review.md'), markdown);
+    writeFileSync(join(outDir, 'llm-review.json'), JSON.stringify({ skipped: 'only excluded files changed', excludedFiles: diff.excludedFiles }, null, 2));
+    console.log(`::notice::AI review skipped the model call: all ${diff.files.length} changed file(s) are on the exclude list (llm_exclude_paths).`);
+    return;
+  }
+
   // The model gets facts only; every job result is included so it can say
   // "the job failed but left no output" instead of guessing.
   const factsForModel = Object.fromEntries(Object.entries(checks).map(([k, c]) => [k, { jobResult: c.jobResult || 'unknown', ...(c.data ?? { output: 'not available' }) }]));
@@ -707,16 +502,7 @@ async function runReview() {
   }
   if (!review) fail(`the model did not return a valid review after 2 attempts (${lastProblem}). Try a more capable model via llm_model.`);
 
-  const markdown = renderMarkdown({
-    review,
-    checks,
-    diff,
-    meta: {
-      sha: process.env.HEAD_SHA, model: config.model, provider: config.provider,
-      repo: process.env.GITHUB_REPOSITORY, serverUrl: process.env.GITHUB_SERVER_URL,
-    },
-  });
-  mkdirSync(outDir, { recursive: true });
+  const markdown = renderMarkdown({ review, checks, diff, meta });
   writeFileSync(join(outDir, 'llm-review.md'), markdown);
   writeFileSync(join(outDir, 'llm-review.json'), JSON.stringify({ review, checks: factsForModel }, null, 2));
   console.log(`Review written to ${join(outDir, 'llm-review.md')} (${markdown.length} characters).`);

@@ -25,6 +25,8 @@ import {
   verdict,
   renderMarkdown,
   postComment,
+  onlyExcludedFiles,
+  renderNothingToReview,
 } from '../scripts/llm-review.mjs';
 
 let failures = 0;
@@ -434,6 +436,51 @@ test('buildPrompt: rules for concerns-as-items, credentials labelled fake, scann
 });
 
 // --- posting ---
+
+// --- nothing to review (only excluded files changed) ---
+
+const lockOnlyDiff = [
+  'diff --git a/package-lock.json b/package-lock.json',
+  '--- a/package-lock.json', '+++ b/package-lock.json', '@@ -1 +1 @@', '-a', '+b',
+  'diff --git a/lib/gen/api.g.dart b/lib/gen/api.g.dart',
+  '--- a/lib/gen/api.g.dart', '+++ b/lib/gen/api.g.dart', '@@ -1 +1 @@', '-a', '+b',
+].join('\n');
+const defaultExcludes = ['package-lock.json', '*.g.dart', '**/__generated__/**', '*_pb2.py'];
+
+test('onlyExcludedFiles: true only when every changed file is excluded', () => {
+  assert.equal(onlyExcludedFiles(prepareDiff(lockOnlyDiff, { excludeGlobs: defaultExcludes, maxBytes: 100000 })), true);
+  // One real source file among the lockfiles -> the model still reviews it.
+  assert.equal(onlyExcludedFiles(prepareDiff(`${lockOnlyDiff}\n${DIFF}`, { excludeGlobs: defaultExcludes, maxBytes: 100000 })), false);
+  // An empty diff is not "only excluded": the review covers check results.
+  assert.equal(onlyExcludedFiles(prepareDiff('', { excludeGlobs: defaultExcludes, maxBytes: 100000 })), false);
+});
+
+test('generated-file globs match at any depth', () => {
+  assert.ok(globToRegExp('*.g.dart').test('lib/src/models/user.g.dart'));
+  assert.ok(globToRegExp('*_pb2.py').test('proto/out/api_pb2.py'));
+  assert.ok(globToRegExp('**/__generated__/**').test('src/__generated__/graphql.ts'));
+  assert.ok(!globToRegExp('*.g.dart').test('lib/src/models/user.dart'));
+});
+
+test('renderNothingToReview: says why, lists the files, verdict from checks only', () => {
+  const diff = prepareDiff(lockOnlyDiff, { excludeGlobs: defaultExcludes, maxBytes: 100000 });
+  const md = renderNothingToReview({ checks: checksFixture(), diff, meta });
+  assert.ok(md.startsWith(MARKER));
+  assert.match(md, /Nothing for the AI to review/);
+  assert.match(md, /no model call/);
+  assert.match(md, /`package-lock\.json`/);
+  assert.match(md, /`lib\/gen\/api\.g\.dart`/);
+  // checksFixture has a failing lint job, so the verdict must not say "good".
+  assert.match(md, /Needs changes/);
+  assert.match(md, /\| Lint \| ❌ \|/);
+});
+
+test('renderNothingToReview: caps the file list', () => {
+  const many = Array.from({ length: 30 }, (_, i) => `diff --git a/gen/f${i}.g.dart b/gen/f${i}.g.dart\n+x`).join('\n');
+  const diff = prepareDiff(many, { excludeGlobs: defaultExcludes, maxBytes: 100000 });
+  const md = renderNothingToReview({ checks: checksFixture(), diff, meta });
+  assert.match(md, /…and 10 more/);
+});
 
 function fakeGithub(existing = []) {
   const calls = [];

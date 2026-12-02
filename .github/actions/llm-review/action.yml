@@ -31,7 +31,10 @@
 #       AI token, a rejected AI token, an invalid provider/model/base URL.
 # Exits non-zero (review mode) on: the diff not being computable, the provider
 #       failing after retries, or the model returning no valid review.
-#       Findings in the review NEVER fail this action. A comment that cannot be
+#       Findings in the review NEVER fail this action. A PR whose every
+#       changed file matches llm_exclude_paths (lockfiles, generated code)
+#       makes no model call: the comment says there was nothing to review and
+#       shows the check results only. A comment that cannot be
 #       posted (fork PR, read-only token) is a warning; the review is still in
 #       the job summary.
 name: LLM Review (advisory)
@@ -80,9 +83,9 @@ inputs:
     required: false
     default: '20'
   llm_exclude_paths:
-    description: "Comma or newline separated globs of files kept out of the diff sent to the model (lockfiles, build output)."
+    description: "Comma or newline separated globs of files kept out of the diff sent to the model (lockfiles, build output, generated code). A PR that changes only such files gets no model call."
     required: false
-    default: 'package-lock.json,pnpm-lock.yaml,yarn.lock,poetry.lock,Pipfile.lock,*.min.js,*.map,dist/**,build/**,coverage/**'
+    default: 'package-lock.json,pnpm-lock.yaml,yarn.lock,poetry.lock,Pipfile.lock,uv.lock,*.min.js,*.map,dist/**,build/**,coverage/**,*.g.dart,*.freezed.dart,*_pb2.py,*_pb2.pyi,*.snap,**/__generated__/**'
   lint_result:
     description: "Result of the lint job: success, failure, cancelled or skipped (review mode)."
     required: false

@@ -166,6 +166,31 @@ run_case "npm_uses_workspaces is true when workspaces are declared" 0 \
 
 rm -rf "${ws_dir}"
 
+# --- npm_root_install_scripts() ---
+is_dir="$(mktemp -d)"
+
+run_case "npm_root_install_scripts dies when package.json is missing" 1 \
+  "source '${lib_path}'; npm_root_install_scripts '${is_dir}'"
+
+echo '{"name":"app","scripts":{"test":"jest","build":"tsc"}}' > "${is_dir}/package.json"
+run_case "npm_root_install_scripts is false with only ordinary scripts" 1 \
+  "source '${lib_path}'; npm_root_install_scripts '${is_dir}'"
+
+echo '{"name":"app","scripts":{"prepare":"husky","postinstall":"node gen.js","test":"jest"}}' > "${is_dir}/package.json"
+run_case "npm_root_install_scripts is true with prepare/postinstall" 0 \
+  "source '${lib_path}'; npm_root_install_scripts '${is_dir}'"
+assert_contains "npm_root_install_scripts names the scripts it found" "postinstall prepare"
+
+echo '{"name":"app","scripts":{"prepare":""}}' > "${is_dir}/package.json"
+run_case "npm_root_install_scripts ignores an empty script" 1 \
+  "source '${lib_path}'; npm_root_install_scripts '${is_dir}'"
+
+echo '{"name": broken' > "${is_dir}/package.json"
+run_case "npm_root_install_scripts treats unparseable package.json as having scripts" 0 \
+  "source '${lib_path}'; npm_root_install_scripts '${is_dir}'"
+
+rm -rf "${is_dir}"
+
 # --- python_deps_fingerprint() ---
 fp_dir="$(mktemp -d)"
 
