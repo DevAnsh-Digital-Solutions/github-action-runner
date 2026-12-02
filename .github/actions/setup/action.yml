@@ -5,10 +5,24 @@
 #       run after.
 #       js/ts:  detects the package manager from whichever lockfile is
 #               present and uses its matching install command.
-#       python: installs Python (actions/setup-python, with pip caching keyed
-#               on the dependency file) and then the project's dependencies
-#               from requirements.txt, or from pyproject.toml when there is
-#               no requirements.txt.
+#       python: installs Python, creates a virtualenv and installs the
+#               project's dependencies into it from requirements.txt, or
+#               from pyproject.toml when there is no requirements.txt. The
+#               virtualenv's bin/ is put first on PATH for later steps.
+#       Caching (input `cache`, default on) saves installed dependencies
+#               between jobs and runs, so a run's 4 jobs (and later runs)
+#               skip the install when nothing changed:
+#               npm:  the node_modules folder, keyed on package-lock.json +
+#                     package.json + OS + exact Node version; an exact match
+#                     skips `npm ci` (single-package projects only, see
+#                     npm_uses_workspaces in scripts/lib.sh). Plus npm's
+#                     download cache via actions/setup-node.
+#               pnpm/yarn: the package manager's download store, keyed on
+#                     the lockfile, so installs don't re-download packages.
+#               python: the virtualenv, keyed on every dependency file + pip
+#                     extras + OS + exact Python version + ISO week (so
+#                     unpinned ranges are refreshed weekly). Plus pip's
+#                     download cache via actions/setup-python.
 # Languages: js, ts, python. flutter/unity hard-fail as not yet implemented;
 #        any other `language` value hard-fails with the supported list.
 # Needs: js/ts: a lockfile (package-lock.json, pnpm-lock.yaml, or yarn.lock)
@@ -20,11 +34,12 @@
 #        the project pins.
 #        No secrets required.
 # Exits non-zero on: an unsupported/not-yet-implemented `language`, a missing
-#        lockfile / Python dependency file, an invalid `pip_extras`, or the
-#        install command itself failing (bad dependency, registry/network
-#        failure, etc).
+#        lockfile / Python dependency file, an invalid `pip_extras` or
+#        `cache`, or the install command itself failing (bad dependency,
+#        registry/network failure, etc). A cache service outage is NOT a
+#        failure: actions/cache only warns, and the install runs as normal.
 name: Setup (JS/TS/Python)
-description: Installs the toolchain and project dependencies for a JS/TS or Python project.
+description: Installs the toolchain and project dependencies for a JS/TS or Python project, reusing cached installs when nothing changed.
 
 inputs:
   language:
@@ -46,15 +61,20 @@ inputs:
     description: "Comma-separated pyproject.toml extras to install (pip install -e '.[extras]') when there is no requirements.txt. Empty installs the project without extras."
     required: false
     default: 'dev'
+  cache:
+    description: "'true' (default) reuses dependencies installed by earlier jobs/runs when the dependency files are unchanged; 'false' always installs fresh."
+    required: false
+    default: 'true'
 
 runs:
   using: composite
   steps:
-    - name: Validate language is implemented
+    - name: Validate inputs
       shell: bash
       env:
         LANGUAGE: ${{ inputs.language }}
         PIP_EXTRAS: ${{ inputs.pip_extras }}
+        CACHE: ${{ inputs.cache }}
       run: |
         set -euo pipefail
         # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
@@ -74,6 +94,10 @@ runs:
         case "${PIP_EXTRAS}" in
           *[!A-Za-z0-9_,.-]*) die "invalid pip_extras '${PIP_EXTRAS}'. Expected a comma-separated list of extra names, e.g. 'dev' or 'dev,test'." ;;
         esac
+        case "${CACHE}" in
+          true|false) ;;
+          *) die "invalid cache '${CACHE}'. Expected 'true' or 'false'." ;;
+        esac
 
     # --- JS/TS ---------------------------------------------------------
     # Steps below that install a toolchain via `uses:` cannot branch with a
@@ -85,6 +109,7 @@ runs:
       shell: bash
       env:
         WORKING_DIR: ${{ inputs.working_dir }}
+        CACHE: ${{ inputs.cache }}
       run: |
         set -euo pipefail
         # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
@@ -92,10 +117,10 @@ runs:
         manager="$(detect_package_manager "${WORKING_DIR}")"
         echo "manager=${manager}" >> "$GITHUB_OUTPUT"
         # actions/setup-node's built-in cache only understands 'npm' without
-        # extra setup (pnpm/yarn caching needs the tool itself on PATH
-        # first, which we don't have yet at this point). Only opt into its
-        # cache for npm; pnpm/yarn installs below still work, just uncached.
-        if [ "${manager}" = "npm" ]; then
+        # extra setup (pnpm/yarn need the tool itself on PATH first, which we
+        # don't have yet here). pnpm/yarn get their store cached by the
+        # "Cache package store" step below instead.
+        if [ "${manager}" = "npm" ] && [ "${CACHE}" = "true" ]; then
           echo "cache=npm" >> "$GITHUB_OUTPUT"
         else
           echo "cache=" >> "$GITHUB_OUTPUT"
@@ -109,12 +134,107 @@ runs:
         cache: ${{ steps.detect.outputs.cache }}
         cache-dependency-path: ${{ inputs.working_dir }}/package-lock.json
 
+    - name: Prepare package manager and cache keys
+      if: inputs.language == 'js' || inputs.language == 'ts'
+      id: jskeys
+      shell: bash
+      working-directory: ${{ inputs.working_dir }}
+      env:
+        MANAGER: ${{ steps.detect.outputs.manager }}
+        CACHE: ${{ inputs.cache }}
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
+        source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
+        require_cmd node "actions/setup-node above should have installed it"
+        require_cmd sha256sum
+        node_version="$(node --version)"
+        case "${MANAGER}" in
+          npm)
+            # npm: ships with Node, nothing to activate
+            lockfile="package-lock.json"
+            store_dir=""
+            ;;
+          pnpm)
+            # pnpm ships via corepack (bundled with Node >=16.9); activated
+            # here, before the cache step, because only pnpm itself can say
+            # where its store lives.
+            corepack enable
+            corepack prepare pnpm@latest --activate
+            lockfile="pnpm-lock.yaml"
+            store_dir="$(pnpm store path --silent)"
+            ;;
+          yarn)
+            # yarn (classic or berry, both handled by corepack)
+            corepack enable
+            lockfile="yarn.lock"
+            # Classic (1.x) and berry keep their download cache in different
+            # places; berry's global cache (its default since v4) lives under
+            # globalFolder rather than the project's cacheFolder.
+            if yarn --version | grep -q '^1\.'; then
+              store_dir="$(yarn cache dir)"
+            elif [ "$(yarn config get enableGlobalCache)" = "true" ]; then
+              store_dir="$(yarn config get globalFolder)/cache"
+            else
+              store_dir="$(yarn config get cacheFolder)"
+            fi
+            ;;
+          *)
+            die "internal error: unrecognized package manager '${MANAGER}' from the detect step"
+            ;;
+        esac
+        require_file "${lockfile}"
+        require_file package.json
+        lock_hash="$(sha256sum "${lockfile}" | cut -d' ' -f1)"
+        # package.json joins the node_modules key: npm ci refuses a
+        # package.json that disagrees with the lockfile, and a cache hit
+        # skips npm ci, so such a mismatch must never be able to hit.
+        modules_hash="$(cat "${lockfile}" package.json | sha256sum | cut -d' ' -f1)"
+        prefix="${RUNNER_OS}-${RUNNER_ARCH}-${MANAGER}"
+        {
+          echo "store_dir=${store_dir}"
+          echo "store_key=deps-store-v1-${prefix}-${lock_hash}"
+          echo "store_restore=deps-store-v1-${prefix}-"
+          echo "modules_key=node-modules-v1-${prefix}-node${node_version}-${modules_hash}"
+          echo "modules_path=$(pwd)/node_modules"
+        } >> "$GITHUB_OUTPUT"
+        # node_modules is cached for single-package npm projects only: a
+        # workspace install also writes node_modules inside each package,
+        # which the one cached folder would not bring back.
+        if [ "${CACHE}" = "true" ] && [ "${MANAGER}" = "npm" ] && ! npm_uses_workspaces .; then
+          echo "cache_modules=true" >> "$GITHUB_OUTPUT"
+        else
+          echo "cache_modules=false" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Cache package store
+      if: (inputs.language == 'js' || inputs.language == 'ts') && inputs.cache == 'true' && steps.detect.outputs.manager != 'npm'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.jskeys.outputs.store_dir }}
+        key: ${{ steps.jskeys.outputs.store_key }}
+        # A store saved for an older lockfile still holds most packages, so
+        # a partial match is worth restoring; the install fetches the rest.
+        restore-keys: ${{ steps.jskeys.outputs.store_restore }}
+
+    - name: Cache node_modules
+      if: (inputs.language == 'js' || inputs.language == 'ts') && steps.jskeys.outputs.cache_modules == 'true'
+      id: modules_cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.jskeys.outputs.modules_path }}
+        # Exact key only, no restore-keys: a hit skips the install, so an
+        # older node_modules would be silently wrong.
+        key: ${{ steps.jskeys.outputs.modules_key }}
+
     - name: Install dependencies
       if: inputs.language == 'js' || inputs.language == 'ts'
       shell: bash
       working-directory: ${{ inputs.working_dir }}
       env:
         MANAGER: ${{ steps.detect.outputs.manager }}
+        CACHE: ${{ inputs.cache }}
+        MODULES_HIT: ${{ steps.modules_cache.outputs.cache-hit }}
       run: |
         set -euo pipefail
         # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
@@ -124,25 +244,32 @@ runs:
           npm)
             # npm: reproducible install straight from package-lock.json
             require_cmd npm
+            # Exact match = same lockfile, package.json, OS and Node, so the
+            # restored folder is what npm ci would have produced.
+            if [ "${MODULES_HIT}" = "true" ] && [ -d node_modules ]; then
+              summary "Dependencies: node_modules restored from cache (exact match), \`npm ci\` skipped."
+              exit 0
+            fi
             npm ci
             ;;
           pnpm)
-            # pnpm ships via corepack (bundled with Node >=16.9); activate
-            # it before installing so `pnpm` is resolvable at all.
-            corepack enable
-            corepack prepare pnpm@latest --activate
-            pnpm install --frozen-lockfile
+            # pnpm: frozen install; --prefer-offline takes packages from the
+            # restored store instead of re-checking the registry for each.
+            pnpm install --frozen-lockfile --prefer-offline
             ;;
           yarn)
-            # yarn (classic or berry, both handled by corepack) install
-            # respecting the committed lockfile.
-            corepack enable
+            # yarn: install respecting the committed lockfile
             yarn install --frozen-lockfile
             ;;
           *)
             die "internal error: unrecognized package manager '${MANAGER}' from the detect step"
             ;;
         esac
+        if [ "${CACHE}" = "true" ]; then
+          summary "Dependencies: installed with ${MANAGER} (no exact cache match; this job saves one for the next run)."
+        else
+          summary "Dependencies: installed with ${MANAGER} (caching turned off)."
+        fi
 
     # --- Python --------------------------------------------------------
 
@@ -161,12 +288,60 @@ runs:
 
     - name: Set up Python
       if: inputs.language == 'python'
+      id: setup_python
       uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
       with:
         python-version: ${{ inputs.python_version }}
-        cache: pip
+        # pip's download cache; '' turns it off when caching is off.
+        cache: ${{ inputs.cache == 'true' && 'pip' || '' }}
         # The cache key hashes this file, so a dependency change busts the cache.
         cache-dependency-path: ${{ inputs.working_dir }}/${{ steps.detect_python.outputs.source }}
+
+    - name: Compute virtualenv cache key
+      if: inputs.language == 'python'
+      id: pykeys
+      shell: bash
+      env:
+        WORKING_DIR: ${{ inputs.working_dir }}
+        SOURCE_FILE: ${{ steps.detect_python.outputs.source }}
+        PIP_EXTRAS: ${{ inputs.pip_extras }}
+        PY_VERSION: ${{ steps.setup_python.outputs.python-version }}
+        CACHE: ${{ inputs.cache }}
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
+        source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
+        require_cmd sha256sum
+        # The exact version is only needed for the cache key; with caching
+        # off the key is never used, so don't fail the job over it.
+        if [ -z "${PY_VERSION}" ] && [ "${CACHE}" = "true" ]; then
+          die "actions/setup-python did not report the installed Python version, so a safe cache key can't be built. Re-run the job; if it keeps happening, set enable_cache: false and report it."
+        fi
+        # Same absolute path in every job: a virtualenv hard-codes its own
+        # location into its scripts, so it only works restored where it was made.
+        venv_dir="${RUNNER_TEMP}/ci-python-venv"
+        fingerprint="$(python_deps_fingerprint "${WORKING_DIR}" "${SOURCE_FILE}" "${PIP_EXTRAS}")"
+        # Self-hosted runners can have a different temp dir; hashing the
+        # path into the key stops them restoring a virtualenv built elsewhere.
+        path_hash="$(printf '%s' "${venv_dir}" | sha256sum | cut -c1-12)"
+        # ISO year-week: an unpinned range (requests>=2) would otherwise stay
+        # on whatever version was cached first for as long as the files don't
+        # change. A weekly rebuild picks up new releases.
+        week="$(date -u +%G-W%V)"
+        {
+          echo "venv_dir=${venv_dir}"
+          echo "key=py-venv-v1-${RUNNER_OS}-${RUNNER_ARCH}-py${PY_VERSION}-${week}-${path_hash}-${fingerprint}"
+        } >> "$GITHUB_OUTPUT"
+
+    - name: Cache virtualenv
+      if: inputs.language == 'python' && inputs.cache == 'true'
+      id: venv_cache
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ steps.pykeys.outputs.venv_dir }}
+        # Exact key only: a hit skips pip entirely, so it must be the same
+        # dependency files, extras, Python version and week.
+        key: ${{ steps.pykeys.outputs.key }}
 
     - name: Install Python dependencies
       if: inputs.language == 'python'
@@ -175,26 +350,58 @@ runs:
       env:
         SOURCE_FILE: ${{ steps.detect_python.outputs.source }}
         PIP_EXTRAS: ${{ inputs.pip_extras }}
+        CACHE: ${{ inputs.cache }}
+        VENV_DIR: ${{ steps.pykeys.outputs.venv_dir }}
+        VENV_HIT: ${{ steps.venv_cache.outputs.cache-hit }}
       run: |
         set -euo pipefail
         # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
         source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
         require_cmd python "actions/setup-python above should have installed it"
-        case "${SOURCE_FILE}" in
-          requirements.txt)
-            # pip: install exactly what requirements.txt lists
-            python -m pip install -r requirements.txt
-            ;;
-          pyproject.toml)
-            # pip: editable install of the project itself, plus the extras
-            # that carry its dev tooling (ruff/pytest/pytest-cov) if any
-            if [ -n "${PIP_EXTRAS}" ]; then
-              python -m pip install -e ".[${PIP_EXTRAS}]"
-            else
-              python -m pip install -e .
-            fi
-            ;;
-          *)
-            die "internal error: unrecognized Python dependency file '${SOURCE_FILE}' from the detect step"
-            ;;
-        esac
+
+        restored="false"
+        if [ "${VENV_HIT}" = "true" ]; then
+          # Only trust a restored virtualenv whose interpreter starts: it
+          # links to setup-python's install, which must still be in place.
+          if "${VENV_DIR}/bin/python" -c 'import sys' >/dev/null 2>&1; then
+            restored="true"
+          else
+            echo "::warning::The cached Python virtualenv could not start Python; installing fresh instead."
+          fi
+        fi
+
+        if [ "${restored}" = "true" ]; then
+          summary "Dependencies: Python virtualenv restored from cache (exact match), \`pip install\` skipped."
+        else
+          rm -rf "${VENV_DIR}"
+          python -m venv "${VENV_DIR}"
+          venv_python="${VENV_DIR}/bin/python"
+          case "${SOURCE_FILE}" in
+            requirements.txt)
+              # pip: install exactly what requirements.txt lists
+              "${venv_python}" -m pip install -r requirements.txt
+              ;;
+            pyproject.toml)
+              # pip: editable install of the project itself, plus the extras
+              # that carry its dev tooling (ruff/pytest/pytest-cov) if any
+              if [ -n "${PIP_EXTRAS}" ]; then
+                "${venv_python}" -m pip install -e ".[${PIP_EXTRAS}]"
+              else
+                "${venv_python}" -m pip install -e .
+              fi
+              ;;
+            *)
+              die "internal error: unrecognized Python dependency file '${SOURCE_FILE}' from the detect step"
+              ;;
+          esac
+          if [ "${CACHE}" = "true" ]; then
+            summary "Dependencies: installed with pip (no exact cache match; this job saves one for the next run)."
+          else
+            summary "Dependencies: installed with pip (caching turned off)."
+          fi
+        fi
+
+        # Later steps in this job (ruff, pytest) must run from the
+        # virtualenv, so put its bin/ first on PATH and mark it active.
+        echo "${VENV_DIR}/bin" >> "$GITHUB_PATH"
+        echo "VIRTUAL_ENV=${VENV_DIR}" >> "$GITHUB_ENV"

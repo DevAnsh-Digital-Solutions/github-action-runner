@@ -6,6 +6,49 @@ tag `v1` points at the latest `v1.x.y` (see
 
 ---
 
+## v1.2.0 — not released yet (test version `v1.2.0-rc.1`)
+
+Phase 1 of the improvement plan: faster runs and an easier start. Builds on
+`v1.1.0-rc.4`. Additive only: one new input with a default, no permission
+changes, so `@v1` consumers need to do nothing.
+
+- **Dependency caching** (`enable_cache`, default `true`). The setup action
+  saves installed dependencies and reuses them on an exact match:
+  `node_modules` for single-package npm projects (skips `npm ci`), the
+  download store for pnpm, yarn and npm workspaces, and a virtualenv for
+  Python (skips `pip install`; rebuilt weekly so loose version ranges still
+  update). Keys include OS, exact runtime version and a hash of every
+  dependency file. A cache outage only warns. Each job's summary says
+  whether it restored or installed.
+- **Python now installs into a virtualenv** (`$RUNNER_TEMP/ci-python-venv`,
+  first on `PATH`) instead of the runner's global Python. Tools are still
+  found as `ruff`, `pytest`, `python -m pytest`.
+- **pnpm and yarn are now cached** (their store was never cached before).
+  pnpm installs with `--prefer-offline`.
+- **Starter templates**: `templates/ci-ts.yml`, `ci-js.yml`,
+  `ci-python.yml`, complete org-policy `ci.yml` files with `CHANGE ME`
+  markers. `self-check` runs actionlint on them.
+- **Cancel old runs**: documented `concurrency:` block (in the templates and
+  the README). It lives in the consumer's `ci.yml`, never cancels pushes to
+  `main` or nightly runs.
+- ESLint's own cache was considered and left out on purpose: with
+  type-aware rules it can reuse a stale result and let an error through.
+- New `scripts/lib.sh` helpers `npm_uses_workspaces` and
+  `python_deps_fingerprint`, with 11 new cases in `tests/test_lib.sh`.
+
+### Validation (`v1.2.0-rc.1`, 2026-12-02)
+
+- `self-check` green, including actionlint on the templates.
+- **python-private PR #15**:
+  - Cache reuse: the second push restored the virtualenv (exact match), so `pip install` was skipped and Setup took about 3 s.
+  - Cache miss: adding `six` to `requirements.txt` produced a new key.
+  - Cancel old runs: the run for `602c32b` showed "1 successful and 8 cancelled checks", and the newer push ran green.
+- **python-private PR #16**: a deliberately wrong assertion kept Unit Test red on both the first run and a cache-restored second run (exact match, `pip install` skipped). Coverage was skipped after the failure.
+- **ts-private PR #2**: the second push restored `node_modules` (exact match), so `npm ci` was skipped and Unit Test passed. Coverage and Dependency Scan fail on purpose in that fixture (coverage below 80%, `lodash@4.17.15` CVE); caching does not affect them.
+- Not exercised on a real consumer: pnpm and yarn store caching, and npm workspaces.
+
+---
+
 ## v1.1.0 — not released yet (test version `v1.1.0-rc.4`)
 
 > `rc.4` because `v1.1.0-rc.1` … `rc.3` already exist: they were the

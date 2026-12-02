@@ -88,8 +88,19 @@ advice only.
 
 ## 3. Pick your scenario (copy-paste)
 
-Every scenario is a complete `ci.yml`. Change `language:` to `js`, `ts` or
-`python`.
+**Fastest start: copy a starter template.** Each is a complete, commented
+`ci.yml` that follows the org policy (Scenario 9 below) and already includes
+[cancel old runs](#cancel-old-runs). Copy it to `.github/workflows/ci.yml` and
+change the lines marked `CHANGE ME`.
+
+| Project | Template |
+|---|---|
+| TypeScript | [templates/ci-ts.yml](templates/ci-ts.yml) |
+| JavaScript | [templates/ci-js.yml](templates/ci-js.yml) |
+| Python | [templates/ci-python.yml](templates/ci-python.yml) |
+
+Want something smaller? Every scenario below is a complete `ci.yml`. Change
+`language:` to `js`, `ts` or `python`.
 
 | # | Scenario | Lint | Tests | Coverage | Dep. scan | Secret scan | AI review |
 |---|---|:-:|:-:|:-:|:-:|:-:|:-:|
@@ -434,6 +445,25 @@ The same reasoning is why the secret scan runs again on **push to `main`**:
 it catches a secret that reached `main` without a PR, for example a direct
 push by an admin.
 
+#### Cancel old runs
+
+When you push to a PR again while its CI is still running, the old run keeps
+going and uses runner minutes for a commit nobody cares about any more. Add
+this block to your `ci.yml`, next to `permissions:`, to stop it:
+
+```yaml
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+```
+
+- **On a PR:** every run of that PR shares one group, so a new push cancels
+  the older run. The cancelled run shows as *Cancelled* (grey), not failed.
+- **Push to `main` and nightly runs:** each gets its own group (`run_id`), so
+  they are **never** cancelled, and every commit on `main` is still scanned.
+- It lives in **your** `ci.yml`, not in the central workflow, because your
+  repo owns its triggers. The starter templates already include it.
+
 More language-specific examples: [docs/consumers/typescript.md](docs/consumers/typescript.md),
 [docs/consumers/python.md](docs/consumers/python.md).
 
@@ -644,6 +674,7 @@ Everything goes under `with:` in your `ci.yml`.
 | `enable_secret_scan` | `true` | Secret scan on/off |
 | `coverage_threshold` | `80` | Minimum % of lines your tests must run |
 | `python_version` | `3.12` | Python version (Python projects only) |
+| `enable_cache` | `true` | Reuse installed dependencies from earlier jobs and runs when nothing changed ([how](#dependency-caching)) |
 | `runner_label` | `ubuntu-latest` | Machine type; must be Linux x64 |
 
 **AI review settings**
@@ -684,6 +715,8 @@ coverage files are auto-detected; Node.js 20; Python dev extra `dev`.
 | Coverage lower than expected | Tests themselves are being counted | Set `[tool.coverage.run] source = ["src"]` |
 | Lint says *crash*, not *findings* | Broken linter config | Read the *Run linter* step |
 | Dependency scan misses a known issue | Version ranges in `requirements.txt` | Pin exact versions (`pip freeze`) or use a lockfile |
+| Something works with `enable_cache: false` but not with caching on | A stale or unusual cached install | Set `enable_cache: false` and tell the maintainers; bumping a dependency file also forces a fresh install |
+| *"Failed to save: Unable to reserve cache"* warning | Two jobs of the same run tried to save the same cache at once | Normal, nothing to do; one of them saved it |
 | *Upload SARIF* warning about Advanced Security | Private repo without Code Security | Normal, nothing to do |
 | `AI_TOKEN is not set` | Secret missing, not passed (`secrets:`), or PR from a fork / Dependabot | Add the secret and the `secrets:` block |
 | `AI_TOKEN was rejected` / HTTP 401 / "API key not valid" | Wrong or expired key, or key for another provider | Make a new key and update the secret |
@@ -755,6 +788,37 @@ flowchart TD
 A **finding** is a real problem in your code. A **crash** is a setup problem
 (bad config, missing tool, network). Both fail the check, and the message says
 which one it was. A check never passes just because a tool was missing.
+
+### Dependency caching
+
+Every check job (lint, unit test, coverage, dependency scan) runs on a fresh
+machine and installs your dependencies first. Without caching, one run
+installs them four times, and every new push installs them all again. With
+`enable_cache: true` (the default), a job that had to install saves what it
+installed, and the next jobs that start (the coverage job, which waits for
+the tests, and every later run) restore it instead of installing again. The
+jobs that start together in the very first run still each install once.
+
+| Project | What is saved | Saved copy is used only when… | On a match |
+|---|---|---|---|
+| npm (one package) | `node_modules` | `package-lock.json`, `package.json`, OS and exact Node version are identical | `npm ci` is skipped |
+| npm workspaces, pnpm, yarn | The download store | Same lockfile (an older one is used too, as a head start) | Install runs, but doesn't re-download |
+| Python | The virtualenv | Every `requirements*.txt` / `constraints*.txt` / `pyproject.toml`, pip extras, OS, exact Python version **and week** are identical | `pip install` is skipped |
+
+- **Safe by design:** a saved install is only skipped-to on an *exact* match,
+  so a changed dependency file always installs fresh. Python saves are also
+  rebuilt every week, so loose ranges like `requests>=2` still pick up new
+  releases.
+- **Can't leak between branches:** GitHub only lets a PR read caches from its
+  own branch and the base branch. A PR's cache never reaches `main`.
+- **Never breaks a run:** if the cache service is down, the job just installs
+  as before.
+- Each job's summary says *restored from cache* or *installed*.
+- GitHub keeps up to 10 GB of caches per repo and drops ones unused for 7
+  days.
+- ESLint's own result cache is deliberately **not** used: with type-aware
+  rules it can reuse results for a file whose imported types changed, which
+  could let a real error through a blocking check.
 
 ### What each check uses
 
@@ -837,6 +901,7 @@ jobs:
 | `@main` | Don't — it can change at any time. |
 | `@v1.1.0-rc.1` … `rc.3` | Don't — old test versions from before `v1.0.0`. |
 | `@v1.1.0-rc.4` | Test version of `v1.1.0` (AI review reads every check). Only for testing. |
+| `@v1.2.0-rc.1` | Test version of `v1.2.0` (dependency caching). Only for testing. |
 
 A breaking change gets a new major version (`v2`); `v1` keeps working.
 

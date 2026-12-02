@@ -44,6 +44,13 @@ jobs:
           # NOT listed here. actionlint still validates every `uses: ./...`
           # reference these workflows make into those action.yml files.
           fail-on-error: true
+      - name: Run actionlint on starter templates
+        uses: raven-actions/actionlint@3d39aea434753780c3b3d4a1a31c854b4dbf49d7 # v2.2.0
+        with:
+          # The copy-paste ci.yml files under templates/ are real workflows
+          # consumers paste as-is, so they must lint clean too.
+          files: 'templates/*.yml'
+          fail-on-error: true
 
   shellcheck:
     name: shellcheck

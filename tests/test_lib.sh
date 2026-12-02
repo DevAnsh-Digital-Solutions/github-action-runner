@@ -150,6 +150,56 @@ run_case "detect_python_scan_files lists every file present, in a stable order" 
 
 rm -rf "${scan_dir}"
 
+# --- npm_uses_workspaces() ---
+ws_dir="$(mktemp -d)"
+
+run_case "npm_uses_workspaces is false with no package.json" 1 \
+  "source '${lib_path}'; npm_uses_workspaces '${ws_dir}'"
+
+echo '{"name":"app","version":"1.0.0"}' > "${ws_dir}/package.json"
+run_case "npm_uses_workspaces is false for a single-package project" 1 \
+  "source '${lib_path}'; npm_uses_workspaces '${ws_dir}'"
+
+echo '{"name":"mono","workspaces":["packages/*"]}' > "${ws_dir}/package.json"
+run_case "npm_uses_workspaces is true when workspaces are declared" 0 \
+  "source '${lib_path}'; npm_uses_workspaces '${ws_dir}'"
+
+rm -rf "${ws_dir}"
+
+# --- python_deps_fingerprint() ---
+fp_dir="$(mktemp -d)"
+
+run_case "python_deps_fingerprint dies when the source file is missing" 1 \
+  "source '${lib_path}'; python_deps_fingerprint '${fp_dir}' requirements.txt ''"
+assert_contains "python_deps_fingerprint names the missing file" "requirements.txt' not found"
+
+printf 'pytest==8.3.3\n' > "${fp_dir}/requirements.txt"
+fp() { bash -c "source '${lib_path}'; python_deps_fingerprint '${fp_dir}' \"\$1\" \"\$2\"" _ "$1" "$2"; }
+fp_base="$(fp requirements.txt '')"
+
+run_case "python_deps_fingerprint prints a 64-character hash" 0 \
+  "[ \"\$(printf '%s' '${fp_base}' | wc -c)\" -eq 64 ]"
+run_case "python_deps_fingerprint is stable for the same inputs" 0 \
+  "[ '$(fp requirements.txt '')' = '${fp_base}' ]"
+run_case "python_deps_fingerprint changes with the extras list" 0 \
+  "[ '$(fp requirements.txt dev)' != '${fp_base}' ]"
+
+printf 'ruff==0.6.9\n' > "${fp_dir}/requirements-dev.txt"
+fp_with_dev="$(fp requirements.txt '')"
+run_case "python_deps_fingerprint changes when a sibling requirements file appears" 0 \
+  "[ '${fp_with_dev}' != '${fp_base}' ]"
+
+mkdir -p "${fp_dir}/requirements"
+printf 'black==24.8.0\n' > "${fp_dir}/requirements/lint.txt"
+run_case "python_deps_fingerprint includes requirements/*.txt" 0 \
+  "[ '$(fp requirements.txt '')' != '${fp_with_dev}' ]"
+
+printf '[project]\nname = "x"\n' > "${fp_dir}/pyproject.toml"
+run_case "python_deps_fingerprint differs between source files" 0 \
+  "[ '$(fp pyproject.toml '')' != '$(fp requirements.txt '')' ]"
+
+rm -rf "${fp_dir}"
+
 if [ "${failures}" -eq 0 ]; then
   echo "All tests passed."
   exit 0
