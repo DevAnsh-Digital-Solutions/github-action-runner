@@ -36,6 +36,17 @@ changes, so `@v1` consumers need to do nothing.
 - New `scripts/lib.sh` helpers `npm_uses_workspaces` and
   `python_deps_fingerprint`, with 11 new cases in `tests/test_lib.sh`.
 
+### Validation (`v1.2.0-rc.1`, 2026-12-02)
+
+- `self-check` green, including actionlint on the templates.
+- **python-private PR #15**:
+  - Cache reuse: the second push restored the virtualenv (exact match), so `pip install` was skipped and Setup took about 3 s.
+  - Cache miss: adding `six` to `requirements.txt` produced a new key.
+  - Cancel old runs: the run for `602c32b` showed "1 successful and 8 cancelled checks", and the newer push ran green.
+- **python-private PR #16**: a deliberately wrong assertion kept Unit Test red on both the first run and a cache-restored second run (exact match, `pip install` skipped). Coverage was skipped after the failure.
+- **ts-private PR #2**: the second push restored `node_modules` (exact match), so `npm ci` was skipped and Unit Test passed. Coverage and Dependency Scan fail on purpose in that fixture (coverage below 80%, `lodash@4.17.15` CVE); caching does not affect them.
+- Not exercised on a real consumer: pnpm and yarn store caching, and npm workspaces.
+
 ---
 
 ## v1.1.0 — not released yet (test version `v1.1.0-rc.4`)
