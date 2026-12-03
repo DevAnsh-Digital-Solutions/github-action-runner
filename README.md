@@ -17,7 +17,7 @@ the checks you want, and get:
 All the check logic lives here, so every repo gets the same behaviour, and fixes
 reach everyone at once.
 
-**Current version: `v1`** (= `v1.0.0`). Use `@v1` in your `ci.yml`.
+**Current version: `v1`** (= `v1.3.0`). Use `@v1` in your `ci.yml`.
 
 ---
 
@@ -924,14 +924,11 @@ jobs:
 | Use | When |
 |---|---|
 | `@v1` | **Recommended.** Always the latest `v1.x.y`; you get fixes automatically. |
-| `@v1.0.0` | You want nothing to change until you update it yourself. |
+| `@v1.3.0` | You want nothing to change until you update it yourself (latest release). |
+| `@v1.0.0` | Previous release; no CI Result, caching or the AI review's scan rows. |
 | `@main` | Don't — it can change at any time. |
 | `@v1.1.0-rc.1` … `rc.3` | Don't — old test versions from before `v1.0.0`. |
-| `@v1.1.0-rc.4` | Test version of `v1.1.0` (AI review reads every check). Only for testing. |
-| `@v1.2.0-rc.1` | Test version of `v1.2.0` (dependency caching). Only for testing. |
-| `@v1.3.0-rc.1` | Test version of `v1.3.0` (CI Result, AI review skips lockfile-only PRs). Only for testing. |
-| `@v1.3.0-rc.2` | Same, plus: no CI Result comment when the AI review is on. Only for testing. |
-| `@v1.3.0-rc.3` | Same, plus: the AI review's check table uses the CI Result wording. Only for testing. |
+| `@v1.1.0-rc.4`, `@v1.2.0-rc.1`, `@v1.3.0-rc.1` … `rc.3` | Don't: old test versions, all included in `v1.3.0`. |
 
 A breaking change gets a new major version (`v2`); `v1` keeps working.
 
@@ -979,6 +976,7 @@ repo, with both a passing and a deliberately failing PR for every check.
 | 1 | JS / TS: lint, tests, coverage, dependency scan, secret scan | Released in `v1.0.0` |
 | 2 | Python: the same five checks | Released in `v1.0.0` |
 | 2+ | Advisory AI review | Released in `v1.0.0` |
+| — | Caching, starter templates, cancel old runs, CI Result, AI review skips lockfile-only PRs | Released in `v1.3.0` |
 | 3 | Flutter | Not started |
 | 4 | Unity | Not started |
 | later | SAST, IaC scan, SBOM | Not started; rules already in [CHECK-POLICY.md](docs/CHECK-POLICY.md) |

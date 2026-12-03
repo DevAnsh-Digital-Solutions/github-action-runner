@@ -6,7 +6,24 @@ tag `v1` points at the latest `v1.x.y` (see
 
 ---
 
-## v1.3.0 — not released yet (test version `v1.3.0-rc.3`)
+## v1.3.0 — 2026-12-03
+
+> **Released together with v1.1.0 and v1.2.0.** Those two versions never got
+> tags of their own, so `v1.3.0` is the first release that contains them. `v1`
+> moves from `v1.0.0` straight to `v1.3.0`. Their sections below list what
+> `@v1` consumers gain.
+
+### Upgrading from `v1.0.0`
+
+- On `@v1`, nothing needs to change. No input was renamed or removed, and no
+  new permission is needed. CI Result uses `contents: read` and
+  `pull-requests: write`, which `v1.0.0` already requires.
+- New: a **CI Result** status check appears on every run. To make it the one
+  required check, add `<job id> / CI Result` in branch protection, for example
+  `pr-checks / CI Result`.
+- Dependency caching (`enable_cache`) is on by default from `v1.2.0`. Set
+  `enable_cache: false` to opt out.
+
 
 Phase 2 of the improvement plan: one combined result, and no AI spend on
 PRs with nothing to review. Builds on `v1.2.0-rc.1`. Additive: one new input
@@ -68,7 +85,7 @@ already grant (`contents: read`, `pull-requests: write`).
 
 ---
 
-## v1.2.0 — not released yet (test version `v1.2.0-rc.1`)
+## v1.2.0 — released as part of v1.3.0 (test version `v1.2.0-rc.1`)
 
 Phase 1 of the improvement plan: faster runs and an easier start. Builds on
 `v1.1.0-rc.4`. Additive only: one new input with a default, no permission
@@ -111,7 +128,7 @@ changes, so `@v1` consumers need to do nothing.
 
 ---
 
-## v1.1.0 — not released yet (test version `v1.1.0-rc.4`)
+## v1.1.0 — released as part of v1.3.0 (test version `v1.1.0-rc.4`)
 
 > `rc.4` because `v1.1.0-rc.1` … `rc.3` already exist: they were the
 > candidates for `v1.0.0`, tagged before that version name was settled.
