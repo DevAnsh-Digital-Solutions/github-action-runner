@@ -133,6 +133,7 @@ permissions:            # all four are required, even for checks you turn off
 
 jobs:
   ci:
+    name: Checks
     uses: DevAnsh-Digital-Solutions/github-action-runner/.github/workflows/central-ci.yml@v1
     with:
       language: ts            # js | ts | python
@@ -155,6 +156,7 @@ permissions:            # all four are required, even for checks you turn off
 
 jobs:
   ci:
+    name: Checks
     uses: DevAnsh-Digital-Solutions/github-action-runner/.github/workflows/central-ci.yml@v1
     with:
       language: ts
@@ -181,6 +183,7 @@ permissions:            # all four are required, even for checks you turn off
 
 jobs:
   ci:
+    name: Checks
     uses: DevAnsh-Digital-Solutions/github-action-runner/.github/workflows/central-ci.yml@v1
     with:
       language: python
@@ -212,6 +215,7 @@ permissions:            # all four are required, even for checks you turn off
 
 jobs:
   ci:
+    name: Checks
     uses: DevAnsh-Digital-Solutions/github-action-runner/.github/workflows/central-ci.yml@v1
     with:
       language: ts
@@ -240,6 +244,7 @@ permissions:            # all four are required, even for checks you turn off
 
 jobs:
   ci:
+    name: Checks
     uses: DevAnsh-Digital-Solutions/github-action-runner/.github/workflows/central-ci.yml@v1
     with:
       language: ts
@@ -269,6 +274,7 @@ permissions:            # all four are required, even for checks you turn off
 
 jobs:
   ci:
+    name: Checks
     uses: DevAnsh-Digital-Solutions/github-action-runner/.github/workflows/central-ci.yml@v1
     with:
       language: python
@@ -308,6 +314,7 @@ permissions:            # all four are required, even for checks you turn off
 
 jobs:
   api:
+    name: API
     uses: DevAnsh-Digital-Solutions/github-action-runner/.github/workflows/central-ci.yml@v1
     with:
       language: ts
@@ -335,6 +342,7 @@ permissions:            # all four are required, even for checks you turn off
 
 jobs:
   ci:
+    name: Checks
     uses: DevAnsh-Digital-Solutions/github-action-runner/.github/workflows/central-ci.yml@v1
     with:
       language: ts
@@ -382,6 +390,7 @@ permissions:            # all four are required, even for checks you turn off
 
 jobs:
   pr-checks:
+    name: PR
     if: github.event_name == 'pull_request'
     uses: DevAnsh-Digital-Solutions/github-action-runner/.github/workflows/central-ci.yml@v1
     with:
@@ -394,6 +403,7 @@ jobs:
       ai_token: ${{ secrets.AI_TOKEN }}
 
   after-merge-secret-scan:
+    name: After merge
     if: github.event_name == 'push'
     uses: DevAnsh-Digital-Solutions/github-action-runner/.github/workflows/central-ci.yml@v1
     with:
@@ -405,6 +415,7 @@ jobs:
       enable_secret_scan: true
 
   nightly-dependency-scan:
+    name: Nightly
     if: github.event_name == 'schedule'
     uses: DevAnsh-Digital-Solutions/github-action-runner/.github/workflows/central-ci.yml@v1
     with:
@@ -671,8 +682,16 @@ The last job of every run, **CI Result**, waits for all the checks and then:
 **Require just this one check.** In the repo's branch protection (Settings →
 Branches → *Require status checks to pass*), add **CI Result** instead of
 listing every check. Turning a check on or off later then needs no change
-there. The name GitHub shows is `<your job id> / CI Result`, for example
-`pr-checks / CI Result` with the starter templates.
+there. The name to add is `<calling job's name> / CI Result`, for example
+`PR / CI Result` with the starter templates.
+
+**Why check names have three parts.** GitHub names each check from a reusable
+workflow as *your workflow's `name:`* / *your calling job's `name:`* (or its id
+if it has none) / *the check*. The starter templates show **`CI / PR / Lint`**:
+the workflow is called `CI`, the calling job is called `PR`, and the check is
+`Lint`. Both of the first two parts come from your own `ci.yml`, so to rename
+them, change `name:` there. Avoid giving the job the same name as the
+workflow, otherwise you get `CI / CI / Lint`.
 
 Want the table on the PR itself? Set `enable_summary_comment: true`: the bot
 posts it once and edits it on every push. With the AI review on, this comment
@@ -932,6 +951,7 @@ jobs:
           printf '%s\n' "lint=$lint" "full=$full" >> "$GITHUB_OUTPUT"
 
   ci:
+    name: Checks
     needs: policy
     if: needs.policy.outputs.lint == 'true'
     uses: DevAnsh-Digital-Solutions/github-action-runner/.github/workflows/central-ci.yml@v1
