@@ -20,7 +20,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
-  CHECK_KEYS, CHECK_TITLES, cell, checkStatuses, gate, loadChecks, row, upsertComment,
+  CHECK_KEYS, CHECK_TITLES, cell, checkStatuses, gate, isUnneeded, loadChecks, row, upsertComment,
 } from './check-results.mjs';
 
 // row() lives in check-results.mjs (the AI review words its table the same
@@ -29,17 +29,22 @@ export { row };
 
 export const RESULT_MARKER = '<!-- central-ci-result -->';
 
-// renderResult({validate, checks, data, meta}) -> {markdown, passed, problems}
+// renderResult({validate, checks, data, meta, unneeded}) -> {markdown, passed, problems}
 // checks: {lint: {enabled, result}, ...}; data: loadChecks() output.
-export function renderResult({ validate, checks, data, meta = {} }) {
-  const decision = gate({ validate, checks });
+// unneeded: true when the PR changed only skip-listed files.
+export function renderResult({ validate, checks, data, meta = {}, unneeded = false }) {
+  const decision = gate({ validate, checks, unneeded });
   const statuses = checkStatuses(data);
   const enabledKeys = CHECK_KEYS.filter((k) => checks[k]?.enabled);
+  const unneededKeys = enabledKeys.filter((k) => isUnneeded(k, checks[k].result, unneeded));
   const failing = decision.problems.filter((p) => p.check !== 'validate');
 
   let heading;
   if (decision.passed && enabledKeys.length === 0) heading = '## ✅ CI Result: no checks are turned on';
-  else if (decision.passed) heading = `## ✅ CI Result: all ${enabledKeys.length} blocking check(s) passed`;
+  else if (decision.passed && unneededKeys.length > 0) {
+    const ran = enabledKeys.length - unneededKeys.length;
+    heading = `## ✅ CI Result: ${ran} blocking check(s) passed, ${unneededKeys.length} not needed (only skip-listed files changed)`;
+  } else if (decision.passed) heading = `## ✅ CI Result: all ${enabledKeys.length} blocking check(s) passed`;
   else if (failing.length === 0) heading = '## ❌ CI Result: the checks could not run';
   else heading = `## ❌ CI Result: ${failing.length} of ${enabledKeys.length} blocking check(s) did not pass`;
 
@@ -49,7 +54,10 @@ export function renderResult({ validate, checks, data, meta = {} }) {
   lines.push('| Check | Result | Details |', '|---|---|---|');
   for (const key of CHECK_KEYS) {
     const problem = decision.problems.find((p) => p.check === key);
-    const r = row({ enabled: Boolean(checks[key]?.enabled), status: statuses[key], problem, hasData: Boolean(data[key]?.data) });
+    const r = row({
+      enabled: Boolean(checks[key]?.enabled), status: statuses[key], problem,
+      hasData: Boolean(data[key]?.data), unneeded: isUnneeded(key, checks[key]?.result, unneeded),
+    });
     lines.push(`| ${CHECK_TITLES[key]} | ${r.icon} | ${cell(r.text)} |`);
   }
   lines.push(
@@ -99,8 +107,12 @@ function runRender() {
     if (c.error) console.log(`::warning::${name}: ${c.error}`);
   }
 
+  // Empty means enable_skip_unchanged was off or not a PR: nothing skipped.
+  const skippedUnchanged = process.env.SKIPPED_UNCHANGED ?? '';
+  if (!['', 'true', 'false'].includes(skippedUnchanged)) fail(`SKIPPED_UNCHANGED must be 'true', 'false' or empty, got '${skippedUnchanged}'`);
   const { markdown, passed, problems } = renderResult({
     validate: process.env.VALIDATE_RESULT ?? '', checks, data, meta: { sha: process.env.HEAD_SHA },
+    unneeded: skippedUnchanged === 'true',
   });
   mkdirSync(outDir, { recursive: true });
   writeFileSync(join(outDir, 'ci-result.md'), markdown);

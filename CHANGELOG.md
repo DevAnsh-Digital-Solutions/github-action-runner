@@ -6,6 +6,61 @@ tag `v1` points at the latest `v1.x.y` (see
 
 ---
 
+## v1.4.0 — not released yet (test version `v1.4.0-rc.3`)
+
+Phase 3 of the improvement plan: skip the checks a docs-only PR cannot
+affect. It is additive and off by default: two new inputs, no permission
+changes, and nothing changes for `@v1` repos until they opt in.
+
+- **`enable_skip_unchanged`** (default `false`). On a pull request whose
+  changed files all match `skip_unchanged_paths`, lint, unit tests and
+  coverage are skipped. The secret scan and dependency scan always run.
+  Pushes, nightly runs and manual runs never skip.
+- **`skip_unchanged_paths`**. The default covers:
+  - Markdown and reStructuredText: `*.md`, `*.mdx`, `*.rst`
+  - `docs/**`, `LICENSE`, `LICENSE.*`, `CODEOWNERS`, `.github/ISSUE_TEMPLATE/**`
+  - Images: `*.png`, `*.jpg`, `*.jpeg`, `*.gif`, `*.webp`
+- **CI Result counts the skipped checks as not needed.** They show ⏭️
+  *not needed* and do not fail it, so a required CI Result check never leaves a
+  docs PR waiting. The AI review table words them the same way, and the
+  model is told they were not needed.
+- **No AI model call on a docs-only PR** (`rc.2`). The AI review comment says
+  *AI model: not called: only docs or other skip-listed files changed*, lists
+  the changed files, and keeps the check table. Its verdict comes from the
+  checks, so a secret in a doc still reads *Needs changes*.
+- **Every AI review comment states whether a model ran** (`rc.2`): either
+  *AI model: `gpt-4o` reviewed N of M changed file(s)* or *AI model: not
+  called: …* (docs-only or lockfile-only). From `rc.3` it is said once, at
+  the top: the footer no longer repeats the model, provider or file count.
+- **The safe direction is always "run everything":** a file not on the list,
+  no changed files, a checkout that is not the PR's merge commit, or a git
+  error all mean every check runs (with a warning for the errors). Renames
+  count both paths (`--no-renames`), so moving code into `docs/` doesn't
+  skip.
+- How it works: `validate-inputs` checks out the PR's merge commit with
+  `fetch-depth: 2` (only when the flag is on and the run is a PR), and the new
+  `changes` action lists `HEAD^1..HEAD` and outputs `skip_unchanged`. New
+  script `scripts/changed-files.mjs` with `tests/test_changed-files.mjs`
+  (12 tests). There are 7 new tests across `test_ci-result.mjs` and
+  `test_llm-review.mjs`.
+- Starter templates will turn it on (`enable_skip_unchanged: true`) when
+  `v1.4.0` is released and `v1` moves. Until then `@v1` doesn't know the input.
+
+### Validation (`v1.4.0-rc.1` to `rc.3`, 2026-12-03)
+
+All on python-private PRs into `release/v1.4-test`, with `enable_skip_unchanged: true`:
+
+- **#20, docs only** (`README.md`, `docs/setup.md`):
+  - Lint, Unit Test and Coverage were skipped.
+  - CI Result passed, with "3 skipped, 7 successful".
+  - The AI table showed ⏭️ *not needed*.
+  - With `rc.2`, the comment said *AI model: not called* and listed "Changed file(s) (2)".
+- **#21, docs and code** (`README.md` and a `.py` file): every check ran and passed. With `rc.3`, the comment showed *AI model: `gpt-4o` via `openai-compatible` reviewed 2 of 2 changed file(s)* once at the top, and the footer no longer repeats it.
+- **#22, docs with a fake AWS key:** lint, tests and coverage were skipped, but Secret Scan failed and CI Result failed, so the scans still run on docs-only PRs. The AI comment said *not called* with *Needs changes* from the checks.
+- Still to confirm: `self-check` on the runner PR, and the full green run of python-private `release/v1.4-test` → `main`.
+
+---
+
 ## v1.3.0 — 2026-12-03
 
 > **Released together with v1.1.0 and v1.2.0.** Those two versions never got

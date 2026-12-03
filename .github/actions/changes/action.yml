@@ -1,0 +1,75 @@
+# .github/actions/changes/action.yml
+#
+# What: Decides, for a pull request, whether every changed file is on the
+#       skip list (docs, images, licence ...). If so it outputs skip=true and
+#       the reusable workflow skips lint, unit tests and coverage, which
+#       cannot be affected by such files. The secret scan and dependency scan
+#       always run. CI Result counts the skipped checks as "not needed".
+#       Not a check: it finds nothing and never fails on what changed.
+# Languages: language-agnostic (it only lists file names).
+# Needs: the PR's merge commit checked out with fetch-depth: 2 (actions/checkout
+#       on a pull_request run checks out refs/pull/N/merge, whose first
+#       parent is the base branch tip, so HEAD^1..HEAD is exactly what the PR
+#       changes); git and node (preinstalled on GitHub-hosted runners).
+#       No token, no secrets.
+# Exits non-zero on: a missing tool or a broken helper script. Anything that
+#       stops it listing the changed files (not a merge commit, git error)
+#       is NOT a failure: it warns and outputs skip=false, so every check
+#       runs. Fail-open here means "run more", never "skip more".
+name: Changed files
+description: Outputs skip=true when a pull request changes only skip-listed files (docs and similar).
+
+inputs:
+  skip_paths:
+    description: "Comma or newline separated globs of files that cannot affect lint, unit tests or coverage. Same glob syntax as llm_exclude_paths."
+    required: true
+
+outputs:
+  skip:
+    description: "'true' when every changed file matched skip_paths; 'false' otherwise, including when the list could not be read."
+    value: ${{ steps.decide.outputs.skip || 'false' }}
+  changed:
+    description: "Number of changed files ('' when they could not be listed)."
+    value: ${{ steps.decide.outputs.changed }}
+
+runs:
+  using: composite
+  steps:
+    - name: Decide
+      id: decide
+      shell: bash
+      env:
+        SKIP_PATHS: ${{ inputs.skip_paths }}
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
+        source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
+        require_cmd git
+        require_cmd node "it decides which files are skip-listed; it is preinstalled on GitHub-hosted runners"
+
+        run_all() {
+          echo "::warning::Skip unchanged: $1 Every check runs."
+          summary "### Skip unchanged: every check runs"
+          summary "$1"
+          echo "skip=false" >> "$GITHUB_OUTPUT"
+          exit 0
+        }
+
+        if [ "${GITHUB_EVENT_NAME}" != "pull_request" ]; then
+          run_all "this is a '${GITHUB_EVENT_NAME}' run; only pull requests can skip checks."
+        fi
+        # A merge commit has two parents. Without HEAD^2 this is not the PR's
+        # merge ref (e.g. a custom checkout ref), so HEAD^1 is not the base.
+        if ! git rev-parse -q --verify 'HEAD^2' > /dev/null; then
+          run_all "the checked-out commit is not the PR's merge commit, so the changed files are unknown."
+        fi
+
+        list="${RUNNER_TEMP}/changed-files.lst"
+        # -z: NUL-separated, so odd file names (spaces, quotes, newlines) are
+        # read exactly and never parsed by the shell. --no-renames: a file
+        # moved from src/ to docs/ shows its old path too, so it cannot
+        # pass as docs-only.
+        if ! git diff --name-only --no-renames -z 'HEAD^1' HEAD > "${list}"; then
+          run_all "git could not list the changed files."
+        fi
+        node "${GITHUB_ACTION_PATH}/../../../scripts/changed-files.mjs" decide "${list}"

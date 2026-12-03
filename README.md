@@ -553,6 +553,7 @@ flowchart LR
 ```text
 🤖 AI review
 Verdict: ❌ Needs changes — 2 high · 1 medium
+AI model: gpt-4o via openai-compatible reviewed 5 of 6 changed file(s), 1 excluded by path.
 
 | Check           | Result | Details                                  |
 | Lint            | ✅     | no findings                              |
@@ -580,6 +581,9 @@ Verdict: ❌ Needs changes — 2 high · 1 medium
   flag".
 - The AI must turn every concern into a checkbox item, and must flag anything
   that looks like a credential as **High** — even if the code says it's fake.
+- The **AI model** line says, once, which model read how many files. When no
+  model was called (a docs-only or lockfile-only PR), it says *not called* and
+  why.
 - Each point is a **checkbox** you can tick as you fix it.
 - There is **one comment per PR**. Each new push **edits** that same comment
   (it shows "edited"); GitHub does not send a notification for edits, and
@@ -657,7 +661,8 @@ branch = true
 The last job of every run, **CI Result**, waits for all the checks and then:
 
 - writes one table with every check: ✅ passed, ⚠️ passed with findings below
-  the blocking level, ❌ did not pass, ➖ turned off, with test counts,
+  the blocking level, ❌ did not pass, ➖ turned off, ⏭️ not needed (see
+  [Skip docs-only PRs](#skip-docs-only-prs)), with test counts,
   coverage %, findings and vulnerable packages;
 - **fails if any turned-on check did not pass**, including a check that never
   ran (for example coverage, which is skipped when tests fail);
@@ -673,6 +678,41 @@ Want the table on the PR itself? Set `enable_summary_comment: true`: the bot
 posts it once and edits it on every push. With the AI review on, this comment
 is not posted: the AI review comment already shows the same table, so a PR
 gets one comment, not two.
+
+### Skip docs-only PRs
+
+A PR that only changes a README or other docs can skip lint, unit tests and
+coverage, since none of them can change. Turn it on with
+`enable_skip_unchanged: true`. It is **off by default**.
+
+- **It only skips when every changed file is on the skip list**
+  (`skip_unchanged_paths`). By default that list is Markdown and reStructuredText (`*.md`, `*.mdx`,
+  `*.rst`), `docs/**`, `LICENSE*`, `CODEOWNERS`, issue templates and images
+  (`png`, `jpg`, `gif`, `webp`).
+- **If even one file isn't on the list, every check runs.** The same goes for
+  a dependency file, a workflow or a `.txt` file.
+- **The secret scan and dependency scan always run.** A key pasted into a
+  `.md` file is still a leak.
+- **CI Result passes.** The skipped checks show ⏭️ *not needed*, so a
+  required **CI Result** check never blocks a docs PR.
+- **No AI call.** With the AI review on, the comment says *AI model: not
+  called* and shows the check table, so you can still see that the scans
+  passed. Every AI review comment starts with an **AI model** line, which says
+  either which model reviewed the PR or why no model was called.
+- **Only pull requests skip.** Pushes, nightly runs and manual runs always run
+  everything.
+- **If the changed files can't be listed, every check runs**, and the run
+  shows a warning.
+
+```yaml
+    with:
+      enable_skip_unchanged: true
+      # Optional: your own list (replaces the default; paths from the repo root)
+      # skip_unchanged_paths: '*.md,docs/**,website/**'
+```
+
+This is not the trigger's `paths-ignore`. That setting starts no run at all, so a
+required check would sit at *"Expected — waiting for status"* forever.
 
 On a **private repo without GitHub Code Security**, an *Upload SARIF* step
 shows a warning and carries on. That is normal; all results are still in the
@@ -698,6 +738,8 @@ Everything goes under `with:` in your `ci.yml`.
 | `coverage_threshold` | `80` | Minimum % of lines your tests must run |
 | `python_version` | `3.12` | Python version (Python projects only) |
 | `enable_cache` | `true` | Reuse installed dependencies from earlier jobs and runs when nothing changed ([how](#dependency-caching)) |
+| `enable_skip_unchanged` | `false` | On a PR that changes only skip-listed files, skip lint, unit tests and coverage ([how](#skip-docs-only-prs)) |
+| `skip_unchanged_paths` | docs, Markdown, licence, images | Files that cannot affect lint, tests or coverage (comma-separated globs, repo-root relative) |
 | `enable_summary_comment` | `false` | Also post the [CI Result](#ci-result-one-check-to-rule-them-all) table as a PR comment, updated on each push. Not posted when `enable_llm_review` is on (that comment already has the table) |
 | `runner_label` | `ubuntu-latest` | Machine type; must be Linux x64 |
 
@@ -740,6 +782,8 @@ coverage files are auto-detected; Node.js 20; Python dev extra `dev`.
 | Lint says *crash*, not *findings* | Broken linter config | Read the *Run linter* step |
 | Dependency scan misses a known issue | Version ranges in `requirements.txt` | Pin exact versions (`pip freeze`) or use a lockfile |
 | Something works with `enable_cache: false` but not with caching on | A stale or unusual cached install | Set `enable_cache: false` and tell the maintainers; bumping a dependency file also forces a fresh install |
+| Lint, Unit Test and Coverage show *Skipped* on a PR | `enable_skip_unchanged` is on and only skip-listed files changed | Expected. CI Result shows ⏭️ *not needed* and passes. The Validate inputs job's summary lists the files |
+| A docs PR still runs every check | A changed file isn't on `skip_unchanged_paths`, or `enable_skip_unchanged` is off | The Validate inputs summary names the file that caused the full run |
 | CI Result is ❌ but every check looks green | A turned-on check was **skipped** (e.g. coverage after failing tests) or **cancelled** | Read the CI Result table; it names the check and why |
 | AI comment says *"Nothing for the AI to review"* | Every changed file is a lockfile or generated file (`llm_exclude_paths`) | Expected: no AI call was made, so nothing was spent |
 | *"Failed to save: Unable to reserve cache"* warning | Two jobs of the same run tried to save the same cache at once | Normal, nothing to do; one of them saved it |
@@ -929,6 +973,9 @@ jobs:
 | `@main` | Don't — it can change at any time. |
 | `@v1.1.0-rc.1` … `rc.3` | Don't — old test versions from before `v1.0.0`. |
 | `@v1.1.0-rc.4`, `@v1.2.0-rc.1`, `@v1.3.0-rc.1` … `rc.3` | Don't: old test versions, all included in `v1.3.0`. |
+| `@v1.4.0-rc.1` | Test version of `v1.4.0` (skip docs-only PRs). Only for testing. |
+| `@v1.4.0-rc.2` | Same, plus: no AI model call on docs-only PRs, and an *AI model* line in every AI comment. Only for testing. |
+| `@v1.4.0-rc.3` | Same, but the *AI model* line appears once, at the top (it's no longer repeated in the footer). Only for testing. |
 
 A breaking change gets a new major version (`v2`); `v1` keeps working.
 
@@ -977,6 +1024,7 @@ repo, with both a passing and a deliberately failing PR for every check.
 | 2 | Python: the same five checks | Released in `v1.0.0` |
 | 2+ | Advisory AI review | Released in `v1.0.0` |
 | — | Caching, starter templates, cancel old runs, CI Result, AI review skips lockfile-only PRs | Released in `v1.3.0` |
+| — | Skip lint, tests and coverage on docs-only PRs | Testing (`v1.4.0-rc.3`) |
 | 3 | Flutter | Not started |
 | 4 | Unity | Not started |
 | later | SAST, IaC scan, SBOM | Not started; rules already in [CHECK-POLICY.md](docs/CHECK-POLICY.md) |

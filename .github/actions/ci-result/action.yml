@@ -19,7 +19,8 @@
 #       and whether it was turned on; with post_comment, a job token with
 #       pull-requests: write. No checkout and no secrets.
 # Exits non-zero on: any turned-on check that failed, was cancelled, or did
-#       not run (e.g. coverage after failing tests); a failed validate-inputs
+#       not run (e.g. coverage after failing tests), except lint, unit tests
+#       and coverage skipped as not needed (input skipped_unchanged); a failed validate-inputs
 #       job; an invalid input. A comment that cannot be posted (fork PR,
 #       read-only token) is only a warning: the table is in the job summary.
 name: CI Result
@@ -63,6 +64,10 @@ inputs:
     description: "The coverage threshold the coverage job enforced (shown in the table)."
     required: false
     default: '80'
+  skipped_unchanged:
+    description: "'true' when enable_skip_unchanged skipped lint, unit tests and coverage because the PR changed only skip-listed files: those rows then read \"not needed\" and do not count as failures. Empty or 'false' otherwise."
+    required: false
+    default: ''
   post_comment:
     description: "'true' also posts the table as a PR comment (pull requests only), updated on each push. Default 'false'."
     required: false
@@ -156,6 +161,7 @@ runs:
         SECRET_SCAN_RESULT: ${{ inputs.secret_scan_result }}
         SECRET_SCAN_DIR: ${{ runner.temp }}/ci-result/secrets
         HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        SKIPPED_UNCHANGED: ${{ inputs.skipped_unchanged }}
       run: |
         set -euo pipefail
         # Writes passed=true|false to GITHUB_OUTPUT and always exits 0 on a
