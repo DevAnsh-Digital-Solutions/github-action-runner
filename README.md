@@ -553,6 +553,7 @@ flowchart LR
 ```text
 🤖 AI review
 Verdict: ❌ Needs changes — 2 high · 1 medium
+AI model: gpt-4o via openai-compatible reviewed 5 of 6 changed file(s), 1 excluded by path.
 
 | Check           | Result | Details                                  |
 | Lint            | ✅     | no findings                              |
@@ -580,6 +581,9 @@ Verdict: ❌ Needs changes — 2 high · 1 medium
   flag".
 - The AI must turn every concern into a checkbox item, and must flag anything
   that looks like a credential as **High** — even if the code says it's fake.
+- The **AI model** line says, once, which model read how many files. When no
+  model was called (a docs-only or lockfile-only PR), it says *not called* and
+  why.
 - Each point is a **checkbox** you can tick as you fix it.
 - There is **one comment per PR**. Each new push **edits** that same comment
   (it shows "edited"); GitHub does not send a notification for edits, and
@@ -971,6 +975,7 @@ jobs:
 | `@v1.1.0-rc.4`, `@v1.2.0-rc.1`, `@v1.3.0-rc.1` … `rc.3` | Don't: old test versions, all included in `v1.3.0`. |
 | `@v1.4.0-rc.1` | Test version of `v1.4.0` (skip docs-only PRs). Only for testing. |
 | `@v1.4.0-rc.2` | Same, plus: no AI model call on docs-only PRs, and an *AI model* line in every AI comment. Only for testing. |
+| `@v1.4.0-rc.3` | Same, but the *AI model* line appears once, at the top (it's no longer repeated in the footer). Only for testing. |
 
 A breaking change gets a new major version (`v2`); `v1` keeps working.
 
@@ -1019,7 +1024,7 @@ repo, with both a passing and a deliberately failing PR for every check.
 | 2 | Python: the same five checks | Released in `v1.0.0` |
 | 2+ | Advisory AI review | Released in `v1.0.0` |
 | — | Caching, starter templates, cancel old runs, CI Result, AI review skips lockfile-only PRs | Released in `v1.3.0` |
-| — | Skip lint, tests and coverage on docs-only PRs | Testing (`v1.4.0-rc.2`) |
+| — | Skip lint, tests and coverage on docs-only PRs | Testing (`v1.4.0-rc.3`) |
 | 3 | Flutter | Not started |
 | 4 | Unity | Not started |
 | later | SAST, IaC scan, SBOM | Not started; rules already in [CHECK-POLICY.md](docs/CHECK-POLICY.md) |

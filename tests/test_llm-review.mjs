@@ -467,7 +467,9 @@ test('renderNothingToReview: says why, lists the files, verdict from checks only
   const md = renderNothingToReview({ checks: checksFixture(), diff, meta });
   assert.ok(md.startsWith(MARKER));
   assert.match(md, /Nothing for the AI to review/);
-  assert.match(md, /no model call/);
+  assert.match(md, /AI model:\*\* not called/);
+  // Said once, at the top only.
+  assert.equal(md.match(/model/gi).length, 2); // the AI model line + the quote
   assert.match(md, /`package-lock\.json`/);
   assert.match(md, /`lib\/gen\/api\.g\.dart`/);
   // checksFixture has a failing lint job, so the verdict must not say "good".
@@ -553,7 +555,9 @@ test('renderNothingToReview: lockfile reason also says the AI was not called', (
 
 test('renderMarkdown: says which model ran and how many files it read', () => {
   const md = renderMarkdown({ review: emptyReview(), checks: checksFixture(), diff: diffFixture(), meta });
-  assert.match(md, /\*\*AI model:\*\* `gpt-x` reviewed \d+ of \d+ changed file\(s\)/);
+  assert.match(md, /\*\*AI model:\*\* `gpt-x` via `openai-compatible` reviewed \d+ of \d+ changed file\(s\)/);
+  // Said once: the footer no longer repeats the model.
+  assert.equal(md.match(/`gpt-x`/g).length, 1);
 });
 
 function fakeGithub(existing = []) {

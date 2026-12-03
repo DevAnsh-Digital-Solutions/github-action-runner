@@ -314,7 +314,7 @@ export function renderNothingToReview({ checks, diff, meta, enabled, unneeded = 
     `> ${why.quote}`,
     '', ...checkTable(statuses),
     '', `<details><summary>${why.list} (${files.length})</summary>`, '', ...listed, ...more, '', '</details>',
-    '', '---', `<sub>Commit \`${(meta.sha ?? 'unknown').slice(0, 7)}\` · no model call · a new push regenerates this comment.</sub>`,
+    '', '---', `<sub>Commit \`${(meta.sha ?? 'unknown').slice(0, 7)}\` · a new push regenerates this comment.</sub>`,
   ];
   return lines.join('\n');
 }
@@ -353,7 +353,14 @@ export function renderMarkdown({ review, checks, diff, meta, enabled, unneeded =
   lines.push(`**Verdict: ${v.icon} ${v.text}**${counts ? ` — ${counts}` : ''}`);
   // Say plainly that a model ran, so this comment is never mistaken for the
   // checks-only one (renderNothingToReview).
-  lines.push('', `**AI model:** \`${String(meta.model ?? 'unknown').replace(/`/g, '')}\` reviewed ${diff.includedFiles.length} of ${diff.files.length} changed file(s).`);
+  // Stated once, here at the top (not again in the footer).
+  const scopeNote = [
+    `reviewed ${diff.includedFiles.length} of ${diff.files.length} changed file(s)`,
+    diff.excludedFiles.length > 0 ? `${diff.excludedFiles.length} excluded by path` : null,
+    diff.truncated ? `${diff.omittedFiles.length} omitted / cut for size (raise llm_max_diff_kb)` : null,
+  ].filter(Boolean).join(', ');
+  const code = (v) => `\`${String(v ?? 'unknown').replace(/`/g, '')}\``;
+  lines.push('', `**AI model:** ${code(meta.model)} via ${code(meta.provider)} ${scopeNote}.`);
   if (review.summary) lines.push('', ...sanitize(review.summary).split('\n').map((l) => `> ${l}`));
   lines.push('', ...checkTable(statuses));
 
@@ -384,12 +391,7 @@ export function renderMarkdown({ review, checks, diff, meta, enabled, unneeded =
     }
   });
 
-  const scopeNote = [
-    `${diff.includedFiles.length} of ${diff.files.length} changed file(s) reviewed`,
-    diff.excludedFiles.length > 0 ? `${diff.excludedFiles.length} excluded by path` : null,
-    diff.truncated ? `${diff.omittedFiles.length} omitted / cut for size (raise llm_max_diff_kb)` : null,
-  ].filter(Boolean).join(', ');
-  lines.push('', '---', `<sub>Commit \`${(meta.sha ?? 'unknown').slice(0, 7)}\` · model \`${meta.model}\` via \`${meta.provider}\` · ${scopeNote} · tick the boxes as you address each point (a new push regenerates this comment).</sub>`);
+  lines.push('', '---', `<sub>Commit \`${(meta.sha ?? 'unknown').slice(0, 7)}\` · tick the boxes as you address each point (a new push regenerates this comment).</sub>`);
 
   let md = lines.join('\n');
   if (md.length > COMMENT_LIMIT) md = `${md.slice(0, COMMENT_LIMIT)}\n\n_…comment cut at GitHub's size limit. Lower llm_max_findings._`;

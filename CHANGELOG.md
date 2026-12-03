@@ -6,7 +6,7 @@ tag `v1` points at the latest `v1.x.y` (see
 
 ---
 
-## v1.4.0 — not released yet (test version `v1.4.0-rc.2`)
+## v1.4.0 — not released yet (test version `v1.4.0-rc.3`)
 
 Phase 3 of the improvement plan: skip the checks a docs-only PR cannot
 affect. It is additive and off by default: two new inputs, no permission
@@ -30,7 +30,8 @@ changes, and nothing changes for `@v1` repos until they opt in.
   checks, so a secret in a doc still reads *Needs changes*.
 - **Every AI review comment states whether a model ran** (`rc.2`): either
   *AI model: `gpt-4o` reviewed N of M changed file(s)* or *AI model: not
-  called: …* (docs-only or lockfile-only).
+  called: …* (docs-only or lockfile-only). From `rc.3` it is said once, at
+  the top: the footer no longer repeats the model, provider or file count.
 - **The safe direction is always "run everything":** a file not on the list,
   no changed files, a checkout that is not the PR's merge commit, or a git
   error all mean every check runs (with a warning for the errors). Renames
