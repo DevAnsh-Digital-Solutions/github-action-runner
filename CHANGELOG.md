@@ -43,6 +43,13 @@ changes, and nothing changes for `@v1` repos until they opt in.
   script `scripts/changed-files.mjs` with `tests/test_changed-files.mjs`
   (12 tests). There are 7 new tests across `test_ci-result.mjs` and
   `test_llm-review.mjs`.
+- **Shorter check names in the starter templates.** The calling jobs are
+  now named `PR`, `After merge` and `Nightly`, so checks read
+  `CI / PR / Lint` instead of `CI / pr-checks / Lint`, and the one check to
+  require is `PR / CI Result`. The README explains the three-part name
+  (workflow / calling job / check) and why `CI / CI / …` happens. A repo
+  already requiring `pr-checks / CI Result` that copies the new template
+  must update its branch rule. Nothing changes in `central-ci.yml`.
 - Starter templates will turn it on (`enable_skip_unchanged: true`) when
   `v1.4.0` is released and `v1` moves. Until then `@v1` doesn't know the input.
 
