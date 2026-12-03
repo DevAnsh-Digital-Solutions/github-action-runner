@@ -231,7 +231,7 @@ export function checkStatuses(checks) {
   return out;
 }
 
-export const STATE_ICON = { pass: '✅', warn: '⚠️', fail: '❌', skipped: '➖', nodata: '❓' };
+export const STATE_ICON = { pass: '✅', warn: '⚠️', fail: '❌', skipped: '➖', nodata: '❓', unneeded: '⏭️' };
 
 // ---------------------------------------------------------------------------
 // Loading the checks' output files
@@ -288,13 +288,28 @@ export function loadChecks({ results, dirs, threshold, changedFiles = [] }) {
 
 export const CHECK_KEYS = ['lint', 'tests', 'coverage', 'dependencies', 'secrets'];
 
-// gate({validate, checks}) -> {passed, problems: [{check, text}]}
+// The checks enable_skip_unchanged may skip on a PR that changes only
+// skip-listed files. The secret and dependency scans are never skipped.
+export const SKIPPABLE_KEYS = ['lint', 'tests', 'coverage'];
+
+export const UNNEEDED_TEXT = 'not needed: only skip-listed files changed (docs, images, …)';
+
+// isUnneeded(key, result, unneeded) -> true when this check was skipped on
+// purpose because the PR changed only skip-listed files. Only a 'skipped'
+// result counts: a check that ran anyway is judged by its result.
+export function isUnneeded(key, result, unneeded) {
+  return Boolean(unneeded) && SKIPPABLE_KEYS.includes(key) && result === 'skipped';
+}
+
+// gate({validate, checks, unneeded}) -> {passed, problems: [{check, text}]}
 // validate: the validate-inputs job's result.
 // checks: {lint: {enabled, result}, ...} with each job's result.
+// unneeded: true when enable_skip_unchanged found a skip-listed-only PR.
 // Decided from job results only, never from parsed output or an LLM: every
 // enabled check must have succeeded. A disabled check is ignored. An enabled
-// check that was skipped did not run (an earlier job failed), so it blocks.
-export function gate({ validate, checks }) {
+// check that was skipped did not run (an earlier job failed), so it blocks,
+// unless it was skipped on purpose as not needed (isUnneeded).
+export function gate({ validate, checks, unneeded = false }) {
   const problems = [];
   if (validate !== 'success') {
     const what = validate === 'skipped' ? 'did not run' : `result: ${validate || 'unknown'}`;
@@ -303,17 +318,20 @@ export function gate({ validate, checks }) {
   for (const key of CHECK_KEYS) {
     const c = checks[key];
     if (!c?.enabled || c.result === 'success') continue;
+    if (isUnneeded(key, c.result, unneeded)) continue;
     problems.push({ check: key, text: whyNotPassed(key, c.result, checks) });
   }
   return { passed: problems.length === 0, problems };
 }
 
-// row({enabled, status, problem, hasData}) -> {state, icon, text}
+// row({enabled, status, problem, hasData, unneeded}) -> {state, icon, text}
 // What one check's table row shows. `status` comes from the parsed output
 // (checkStatuses); `problem` is the gate's reason when the check blocks;
-// `hasData` says whether the check's output file was found and parsed.
-export function row({ enabled, status, problem, hasData }) {
+// `hasData` says whether the check's output file was found and parsed;
+// `unneeded` says it was skipped on purpose (isUnneeded).
+export function row({ enabled, status, problem, hasData, unneeded = false }) {
   if (!enabled) return { state: 'skipped', icon: STATE_ICON.skipped, text: 'turned off' };
+  if (unneeded && !problem) return { state: 'unneeded', icon: STATE_ICON.unneeded, text: UNNEEDED_TEXT };
   if (!problem) return { state: status.state, icon: STATE_ICON[status.state] ?? STATE_ICON.pass, text: status.text };
   // Blocking: always ❌. Keep the parsed detail when there is some (e.g.
   // "4 passed, 1 failed"), otherwise say why the job did not pass.
@@ -329,15 +347,19 @@ export function row({ enabled, status, problem, hasData }) {
 // coverage "did not run because Unit tests did not pass"). Used by the AI
 // review comment, so it never reads milder than the check that blocks.
 // enabled: {lint: bool, ...}; without it, the plain checkStatuses(data).
-export function blockingStatuses(data, enabled) {
+// unneeded: true when the PR changed only skip-listed files (see gate()).
+export function blockingStatuses(data, enabled, { unneeded = false } = {}) {
   const statuses = checkStatuses(data);
   if (!enabled) return statuses;
   const checks = Object.fromEntries(CHECK_KEYS.map((k) => [k, { enabled: Boolean(enabled[k]), result: data[k]?.jobResult ?? '' }]));
   // validate-inputs passed, or no check would have run to be reviewed.
-  const { problems } = gate({ validate: 'success', checks });
+  const { problems } = gate({ validate: 'success', checks, unneeded });
   const out = {};
   for (const key of CHECK_KEYS) {
-    const r = row({ enabled: checks[key].enabled, status: statuses[key], problem: problems.find((p) => p.check === key), hasData: Boolean(data[key]?.data) });
+    const r = row({
+      enabled: checks[key].enabled, status: statuses[key], problem: problems.find((p) => p.check === key),
+      hasData: Boolean(data[key]?.data), unneeded: isUnneeded(key, checks[key].result, unneeded),
+    });
     out[key] = { state: r.state, text: r.text };
   }
   return out;

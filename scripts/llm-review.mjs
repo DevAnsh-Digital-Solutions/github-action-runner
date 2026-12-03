@@ -37,7 +37,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { callModel, checkToken, resolveConfig, scrub } from './llm-client.mjs';
 import {
-  CHECK_TITLES, STATE_ICON, blockingStatuses, cell, checkStatuses, loadChecks, sanitize, upsertComment,
+  CHECK_TITLES, STATE_ICON, UNNEEDED_TEXT, blockingStatuses, cell, checkStatuses, isUnneeded, loadChecks, sanitize, upsertComment,
 } from './check-results.mjs';
 
 // Re-exported so existing callers and tests keep importing them from here.
@@ -280,8 +280,8 @@ export function onlyExcludedFiles(diff) {
 // onlyExcludedFiles() is true: no model call, just the check table and the
 // list of excluded files, so the comment still says why there is no review.
 // enabled ({lint: bool, ...}, optional): words the table like CI Result.
-export function renderNothingToReview({ checks, diff, meta, enabled, maxListed = 20 }) {
-  const statuses = blockingStatuses(checks, enabled);
+export function renderNothingToReview({ checks, diff, meta, enabled, unneeded = false, maxListed = 20 }) {
+  const statuses = blockingStatuses(checks, enabled, { unneeded });
   // An empty review: the verdict then follows the real check results only.
   const empty = { sections: Object.fromEntries(SECTION_KEYS.map((k) => [k, { items: [] }])) };
   const v = verdict(statuses, empty);
@@ -311,8 +311,8 @@ export function verdict(statuses, review) {
 // renderMarkdown({review, checks, diff, meta, enabled}) -> the PR comment body.
 // meta: {sha, model, provider, repo, serverUrl}
 // enabled ({lint: bool, ...}, optional): words the table like CI Result.
-export function renderMarkdown({ review, checks, diff, meta, enabled }) {
-  const statuses = blockingStatuses(checks, enabled);
+export function renderMarkdown({ review, checks, diff, meta, enabled, unneeded = false }) {
+  const statuses = blockingStatuses(checks, enabled, { unneeded });
   const v = verdict(statuses, review);
   const known = new Set([
     ...diff.files,
@@ -478,6 +478,8 @@ async function runReview() {
     if (c.error) console.log(`::warning::${name}: ${c.error}`);
   }
   const enabled = enabledFromEnv();
+  // enable_skip_unchanged skipped lint/tests/coverage on a docs-only PR.
+  const unneeded = process.env.SKIPPED_UNCHANGED === 'true';
   const meta = {
     sha: process.env.HEAD_SHA, model: config.model, provider: config.provider,
     repo: process.env.GITHUB_REPOSITORY, serverUrl: process.env.GITHUB_SERVER_URL,
@@ -485,7 +487,7 @@ async function runReview() {
   mkdirSync(outDir, { recursive: true });
 
   if (onlyExcludedFiles(diff)) {
-    const markdown = renderNothingToReview({ checks, diff, meta, enabled });
+    const markdown = renderNothingToReview({ checks, diff, meta, enabled, unneeded });
     writeFileSync(join(outDir, 'llm-review.md'), markdown);
     writeFileSync(join(outDir, 'llm-review.json'), JSON.stringify({ skipped: 'only excluded files changed', excludedFiles: diff.excludedFiles }, null, 2));
     console.log(`::notice::AI review skipped the model call: all ${diff.files.length} changed file(s) are on the exclude list (llm_exclude_paths).`);
@@ -494,7 +496,11 @@ async function runReview() {
 
   // The model gets facts only; every job result is included so it can say
   // "the job failed but left no output" instead of guessing.
-  const factsForModel = Object.fromEntries(Object.entries(checks).map(([k, c]) => [k, { jobResult: c.jobResult || 'unknown', ...(c.data ?? { output: 'not available' }) }]));
+  // A check skipped as not needed is described as such, so the model does
+  // not read "skipped" as a problem to point out.
+  const factsForModel = Object.fromEntries(Object.entries(checks).map(([k, c]) => [k, isUnneeded(k, c.jobResult, unneeded)
+    ? { jobResult: UNNEEDED_TEXT }
+    : { jobResult: c.jobResult || 'unknown', ...(c.data ?? { output: 'not available' }) }]));
 
   const prompt = buildPrompt({ language: process.env.LANGUAGE ?? 'unknown', checks: factsForModel, diff, maxFindings });
   const call = (user) => callModel(config, { system: prompt.system, user }, { timeoutMs, maxOutputTokens });
@@ -518,7 +524,7 @@ async function runReview() {
   }
   if (!review) fail(`the model did not return a valid review after 2 attempts (${lastProblem}). Try a more capable model via llm_model.`);
 
-  const markdown = renderMarkdown({ review, checks, diff, meta, enabled });
+  const markdown = renderMarkdown({ review, checks, diff, meta, enabled, unneeded });
   writeFileSync(join(outDir, 'llm-review.md'), markdown);
   writeFileSync(join(outDir, 'llm-review.json'), JSON.stringify({ review, checks: factsForModel }, null, 2));
   console.log(`Review written to ${join(outDir, 'llm-review.md')} (${markdown.length} characters).`);

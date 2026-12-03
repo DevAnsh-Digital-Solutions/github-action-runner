@@ -518,6 +518,18 @@ test('renderMarkdown: a turned-off check never counts as failing in the verdict'
   assert.doesNotMatch(md, /Needs changes/);
 });
 
+test('renderMarkdown: docs-only PR shows not-needed rows, not ❌', () => {
+  const checks = checksFixture({
+    lint: { jobResult: 'skipped', data: null },
+    tests: { jobResult: 'skipped', data: null },
+    coverage: { jobResult: 'skipped', data: null },
+  });
+  const md = renderMarkdown({ review: emptyReview(), checks, diff: diffFixture(), meta, enabled: ON, unneeded: true });
+  assert.match(md, /\| Lint \| ⏭️ \| not needed/);
+  assert.match(md, /\| Coverage \| ⏭️ \| not needed/);
+  assert.doesNotMatch(md, /Needs changes/);
+});
+
 function fakeGithub(existing = []) {
   const calls = [];
   const fetchImpl = async (url, init) => {

@@ -22,6 +22,16 @@
 # the PR diff plus every other check's output and comments on the
 # PR). Both are continue-on-error, so they can never block a run.
 #
+# Skip unchanged (enable_skip_unchanged, default off): on a pull request that
+# changes only skip-listed files (skip_unchanged_paths: docs, images,
+# licence ...), validate-inputs outputs skip_unchanged=true and lint, unit
+# tests and coverage are skipped. The secret and dependency scans always run.
+# CI Result and the AI review show those checks as "not needed", and CI
+# Result still passes, so a required CI Result check is never left waiting.
+# Pushes, nightly and manual runs never skip. Done inside the run, not with
+# the trigger's paths-ignore, which would start no run at all and leave a
+# required status check "Expected — waiting" forever.
+#
 # CI Result (always on): a last job that runs after every check, writes one
 # table with every check's outcome, and fails if any turned-on check did not
 # pass. Repos can require just this one status check. It is not a check of its
@@ -44,7 +54,7 @@
 # follow-up work.
 #
 # RELEASE REF: the references below point at this commit's own tag
-# (currently `@v1.3.0`), so a consumer calling that tag runs exactly the
+# (currently `@v1.4.0-rc.1`), so a consumer calling that tag runs exactly the
 # actions released with this workflow. Every release or pre-release must bump
 # them to its own tag in the commit that gets tagged (see README →
 # Under the hood → Versions).
@@ -152,6 +162,16 @@ on:
         type: string
         required: false
         default: 'package-lock.json,pnpm-lock.yaml,yarn.lock,poetry.lock,Pipfile.lock,uv.lock,*.min.js,*.map,dist/**,build/**,coverage/**,*.g.dart,*.freezed.dart,*_pb2.py,*_pb2.pyi,*.snap,**/__generated__/**'
+      enable_skip_unchanged:
+        description: "On a pull request that changes only files matching skip_unchanged_paths (docs, images, ...), skip lint, unit tests and coverage. The secret and dependency scans still run, and CI Result counts the skipped checks as not needed. Pushes, nightly and manual runs never skip. Default false."
+        type: boolean
+        required: false
+        default: false
+      skip_unchanged_paths:
+        description: "Comma or newline separated globs (repo-root relative, same syntax as llm_exclude_paths) of files that cannot affect lint, unit tests or coverage. Used only with enable_skip_unchanged. A PR skips only when EVERY changed file matches."
+        type: string
+        required: false
+        default: '*.md,*.mdx,*.rst,docs/**,LICENSE,LICENSE.*,CODEOWNERS,.github/ISSUE_TEMPLATE/**,*.png,*.jpg,*.jpeg,*.gif,*.webp'
       enable_summary_comment:
         description: "Also post the CI Result table as a PR comment (one comment, updated on each push). Pull requests only. Skipped when enable_llm_review is true, since the AI review comment already shows the same table. Default false: the table is always in the CI Result job's summary."
         type: boolean
@@ -173,6 +193,11 @@ jobs:
     runs-on: ${{ inputs.runner_label }}
     permissions:
       contents: read
+    outputs:
+      # 'true' only when enable_skip_unchanged is on, this is a PR, and every
+      # changed file is skip-listed. Anything else (off, not a PR, a list
+      # that could not be read) is 'false': every check runs.
+      skip_unchanged: ${{ steps.changes.outputs.skip || 'false' }}
     steps:
       - name: Check language is supported
         shell: bash
@@ -216,10 +241,25 @@ jobs:
             echo "::error::enable_coverage requires enable_unit_test to also be true — coverage is parsed from the unit-test run's output."
             exit 1
           fi
+      # Skip unchanged: list the PR's changed files. fetch-depth: 2 is enough,
+      # because a pull_request checkout is the PR's merge commit and its first
+      # parent is the base branch tip (see .github/actions/changes).
+      - name: Checkout (changed files)
+        if: inputs.enable_skip_unchanged && github.event_name == 'pull_request'
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - name: Changed files
+        id: changes
+        if: inputs.enable_skip_unchanged && github.event_name == 'pull_request'
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/changes@v1.4.0-rc.1
+        with:
+          skip_paths: ${{ inputs.skip_unchanged_paths }}
 
   lint:
     name: Lint
-    if: inputs.enable_lint
+    if: inputs.enable_lint && needs.validate-inputs.outputs.skip_unchanged != 'true'
     needs: validate-inputs
     runs-on: ${{ inputs.runner_label }}
     permissions:
@@ -230,21 +270,21 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.3.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.4.0-rc.1
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
           python_version: ${{ inputs.python_version }}
           cache: ${{ inputs.enable_cache }}
       - name: Lint
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/lint@v1.3.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/lint@v1.4.0-rc.1
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
 
   unit-test:
     name: Unit Test
-    if: inputs.enable_unit_test
+    if: inputs.enable_unit_test && needs.validate-inputs.outputs.skip_unchanged != 'true'
     needs: validate-inputs
     runs-on: ${{ inputs.runner_label }}
     permissions:
@@ -253,21 +293,21 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.3.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.4.0-rc.1
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
           python_version: ${{ inputs.python_version }}
           cache: ${{ inputs.enable_cache }}
       - name: Unit test
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/unit-test@v1.3.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/unit-test@v1.4.0-rc.1
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
 
   coverage:
     name: Coverage
-    if: inputs.enable_coverage
+    if: inputs.enable_coverage && needs.validate-inputs.outputs.skip_unchanged != 'true'
     needs: [validate-inputs, unit-test]
     runs-on: ${{ inputs.runner_label }}
     permissions:
@@ -276,14 +316,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.3.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.4.0-rc.1
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
           python_version: ${{ inputs.python_version }}
           cache: ${{ inputs.enable_cache }}
       - name: Coverage
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/coverage@v1.3.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/coverage@v1.4.0-rc.1
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
@@ -302,14 +342,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.3.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.4.0-rc.1
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
           python_version: ${{ inputs.python_version }}
           cache: ${{ inputs.enable_cache }}
       - name: Dependency scan
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/dependency-scan@v1.3.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/dependency-scan@v1.4.0-rc.1
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
@@ -331,7 +371,7 @@ jobs:
           # and for the pull_request mode to be able to diff base..head.
           fetch-depth: 0
       - name: Secret scan
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/secret-scan@v1.3.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/secret-scan@v1.4.0-rc.1
         with:
           working_dir: ${{ inputs.working_dir }}
 
@@ -354,7 +394,7 @@ jobs:
     steps:
       - name: Preflight
         id: preflight
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/llm-review@v1.3.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/llm-review@v1.4.0-rc.1
         with:
           mode: preflight
           language: ${{ inputs.language }}
@@ -368,7 +408,7 @@ jobs:
     # !cancelled() instead of the implicit success(): the review must run when
     # the other checks FAILED, since explaining those failures is the point.
     if: ${{ !cancelled() && inputs.enable_llm_review && needs.llm-preflight.outputs.ready == 'true' }}
-    needs: [llm-preflight, lint, unit-test, coverage, dependency-scan, secret-scan]
+    needs: [validate-inputs, llm-preflight, lint, unit-test, coverage, dependency-scan, secret-scan]
     runs-on: ${{ inputs.runner_label }}
     continue-on-error: true
     permissions:
@@ -381,7 +421,7 @@ jobs:
           # Full history so the PR diff (base...head) can be computed.
           fetch-depth: 0
       - name: Review
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/llm-review@v1.3.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/llm-review@v1.4.0-rc.1
         with:
           mode: review
           language: ${{ inputs.language }}
@@ -409,6 +449,7 @@ jobs:
           dependency_scan_result: ${{ needs.dependency-scan.result }}
           secret_scan_result: ${{ needs.secret-scan.result }}
           coverage_threshold: ${{ inputs.coverage_threshold }}
+          skipped_unchanged: ${{ needs.validate-inputs.outputs.skip_unchanged }}
 
   # --- One combined result ----------------------------------------------
   # !cancelled() instead of the implicit success(): it must run when checks
@@ -425,7 +466,7 @@ jobs:
       pull-requests: write # only used with enable_summary_comment; never contents: write
     steps:
       - name: CI Result
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/ci-result@v1.3.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/ci-result@v1.4.0-rc.1
         with:
           validate_result: ${{ needs.validate-inputs.result }}
           lint_enabled: ${{ inputs.enable_lint }}
@@ -439,6 +480,8 @@ jobs:
           secret_scan_enabled: ${{ inputs.enable_secret_scan }}
           secret_scan_result: ${{ needs.secret-scan.result }}
           coverage_threshold: ${{ inputs.coverage_threshold }}
+          # Lint/tests/coverage skipped on a docs-only PR count as not needed.
+          skipped_unchanged: ${{ needs.validate-inputs.outputs.skip_unchanged }}
           # Not when the AI review is on: its comment already has this table,
           # and two bot comments with the same table on one PR is noise.
           post_comment: ${{ inputs.enable_summary_comment && !inputs.enable_llm_review }}

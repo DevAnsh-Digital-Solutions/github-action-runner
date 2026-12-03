@@ -182,6 +182,51 @@ test('CLI render: a bad enable flag is a hard error', () => {
   assert.match(r.stderr, /LINT_ENABLED must be 'true' or 'false'/);
 });
 
+// --- skip unchanged (enable_skip_unchanged) ---
+
+const docsOnly = () => allOn('success', {
+  lint: { enabled: true, result: 'skipped' },
+  tests: { enabled: true, result: 'skipped' },
+  coverage: { enabled: true, result: 'skipped' },
+});
+
+test('gate: lint/tests/coverage skipped as not needed do not block', () => {
+  assert.equal(gate({ validate: 'success', checks: docsOnly(), unneeded: true }).passed, true);
+  // Without the flag the same skips are a real problem.
+  assert.equal(gate({ validate: 'success', checks: docsOnly() }).passed, false);
+});
+
+test('gate: the scans are never "not needed"', () => {
+  const checks = allOn('skipped', { secrets: { enabled: true, result: 'skipped' } });
+  const g = gate({ validate: 'success', checks, unneeded: true });
+  assert.deepEqual(g.problems.map((p) => p.check), ['dependencies', 'secrets']);
+});
+
+test('gate: a check that ran anyway is judged by its result', () => {
+  const g = gate({ validate: 'success', checks: allOn('success', { lint: { enabled: true, result: 'failure' } }), unneeded: true });
+  assert.deepEqual(g.problems.map((p) => p.check), ['lint']);
+});
+
+test('renderResult: docs-only PR shows ⏭️ rows and a passing heading', () => {
+  const checks = docsOnly();
+  const { markdown, passed } = renderResult({ validate: 'success', checks, data: noData(checks), unneeded: true });
+  assert.equal(passed, true);
+  assert.match(markdown, /## ✅ CI Result: 2 blocking check\(s\) passed, 3 not needed/);
+  assert.match(markdown, /\| Coverage \| ⏭️ \| not needed: only skip-listed files changed/);
+});
+
+test('CLI render: SKIPPED_UNCHANGED=true passes a docs-only run', () => {
+  const r = runCli(() => ({ LINT_RESULT: 'skipped', UNIT_TEST_RESULT: 'skipped', COVERAGE_RESULT: 'skipped', SKIPPED_UNCHANGED: 'true' }));
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.output, /passed=true/);
+});
+
+test('CLI render: a bad SKIPPED_UNCHANGED is a hard error', () => {
+  const r = runCli(() => ({ SKIPPED_UNCHANGED: 'yes' }));
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /SKIPPED_UNCHANGED must be/);
+});
+
 // --- comment marker ---
 
 test('upsertComment: requires a marker and only edits its own marked comment', async () => {

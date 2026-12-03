@@ -6,6 +6,40 @@ tag `v1` points at the latest `v1.x.y` (see
 
 ---
 
+## v1.4.0 — not released yet (test version `v1.4.0-rc.1`)
+
+Phase 3 of the improvement plan: skip the checks a docs-only PR cannot
+affect. It is additive and off by default: two new inputs, no permission
+changes, and nothing changes for `@v1` repos until they opt in.
+
+- **`enable_skip_unchanged`** (default `false`). On a pull request whose
+  changed files all match `skip_unchanged_paths`, lint, unit tests and
+  coverage are skipped. The secret scan and dependency scan always run.
+  Pushes, nightly runs and manual runs never skip.
+- **`skip_unchanged_paths`**. The default covers:
+  - Markdown and reStructuredText: `*.md`, `*.mdx`, `*.rst`
+  - `docs/**`, `LICENSE`, `LICENSE.*`, `CODEOWNERS`, `.github/ISSUE_TEMPLATE/**`
+  - Images: `*.png`, `*.jpg`, `*.jpeg`, `*.gif`, `*.webp`
+- **CI Result counts the skipped checks as not needed.** They show ⏭️
+  *not needed* and do not fail it, so a required CI Result check never leaves a
+  docs PR waiting. The AI review table words them the same way, and the
+  model is told they were not needed.
+- **The safe direction is always "run everything":** a file not on the list,
+  no changed files, a checkout that is not the PR's merge commit, or a git
+  error all mean every check runs (with a warning for the errors). Renames
+  count both paths (`--no-renames`), so moving code into `docs/` doesn't
+  skip.
+- How it works: `validate-inputs` checks out the PR's merge commit with
+  `fetch-depth: 2` (only when the flag is on and the run is a PR), and the new
+  `changes` action lists `HEAD^1..HEAD` and outputs `skip_unchanged`. New
+  script `scripts/changed-files.mjs` with `tests/test_changed-files.mjs`
+  (12 tests). There are 7 new tests across `test_ci-result.mjs` and
+  `test_llm-review.mjs`.
+- Starter templates will turn it on (`enable_skip_unchanged: true`) when
+  `v1.4.0` is released and `v1` moves. Until then `@v1` doesn't know the input.
+
+---
+
 ## v1.3.0 — 2026-12-03
 
 > **Released together with v1.1.0 and v1.2.0.** Those two versions never got

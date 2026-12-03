@@ -130,6 +130,10 @@ inputs:
     description: "The coverage threshold the coverage job enforced (review mode)."
     required: false
     default: '80'
+  skipped_unchanged:
+    description: "'true' when enable_skip_unchanged skipped lint, unit tests and coverage because the PR changed only skip-listed files: those table rows read \"not needed\" and do not count as failures. Empty or 'false' otherwise."
+    required: false
+    default: ''
   github_token:
     description: "Token used to post the PR comment. Needs pull-requests: write."
     required: false
@@ -334,6 +338,7 @@ runs:
         SECRET_SCAN_RESULT: ${{ inputs.secret_scan_result }}
         SECRETS_DIR: ${{ runner.temp }}/llm-review/secrets
         HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        SKIPPED_UNCHANGED: ${{ inputs.skipped_unchanged }}
       run: |
         set -euo pipefail
         # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
