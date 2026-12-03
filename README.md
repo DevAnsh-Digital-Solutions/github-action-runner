@@ -643,13 +643,36 @@ branch = true
 
 | Where | What you see |
 |---|---|
-| **PR → checks list** | One line per check: ✅ passed, ❌ failed, ⊘ skipped (turned off) |
+| **PR → checks list** | One line per check: ✅ passed, ❌ failed, ⊘ skipped (turned off), plus **CI Result** |
+| **CI Result → Summary** | One table for the whole run: every check's outcome with its key numbers |
 | **PR → conversation** | The AI review comment (if on) |
 | **PR → Files changed** | Notes on the exact lines with problems (up to 15 per check) |
 | **Check → Details → Summary** | A table for each check: what was found, test totals, coverage %, vulnerable packages |
 | **Check → Details → last step** | Why it failed and what to do next |
 | **Run → Artifacts** | Downloadable full reports (`lint-sarif`, `coverage-report`, `llm-review`, …) |
 | **Security → Code scanning** | Lint and scan findings, if your plan includes GitHub Code Security |
+
+### CI Result: one check to rule them all
+
+The last job of every run, **CI Result**, waits for all the checks and then:
+
+- writes one table with every check: ✅ passed, ⚠️ passed with findings below
+  the blocking level, ❌ did not pass, ➖ turned off, with test counts,
+  coverage %, findings and vulnerable packages;
+- **fails if any turned-on check did not pass**, including a check that never
+  ran (for example coverage, which is skipped when tests fail);
+- ignores the AI review, which is advisory.
+
+**Require just this one check.** In the repo's branch protection (Settings →
+Branches → *Require status checks to pass*), add **CI Result** instead of
+listing every check. Turning a check on or off later then needs no change
+there. The name GitHub shows is `<your job id> / CI Result`, for example
+`pr-checks / CI Result` with the starter templates.
+
+Want the table on the PR itself? Set `enable_summary_comment: true`: the bot
+posts it once and edits it on every push. With the AI review on, this comment
+is not posted: the AI review comment already shows the same table, so a PR
+gets one comment, not two.
 
 On a **private repo without GitHub Code Security**, an *Upload SARIF* step
 shows a warning and carries on. That is normal; all results are still in the
@@ -675,6 +698,7 @@ Everything goes under `with:` in your `ci.yml`.
 | `coverage_threshold` | `80` | Minimum % of lines your tests must run |
 | `python_version` | `3.12` | Python version (Python projects only) |
 | `enable_cache` | `true` | Reuse installed dependencies from earlier jobs and runs when nothing changed ([how](#dependency-caching)) |
+| `enable_summary_comment` | `false` | Also post the [CI Result](#ci-result-one-check-to-rule-them-all) table as a PR comment, updated on each push. Not posted when `enable_llm_review` is on (that comment already has the table) |
 | `runner_label` | `ubuntu-latest` | Machine type; must be Linux x64 |
 
 **AI review settings**
@@ -687,7 +711,7 @@ Everything goes under `with:` in your `ci.yml`.
 | `llm_base_url` | the provider's own | Only for other OpenAI-compatible providers |
 | `llm_max_findings` | `20` | Most points in the comment |
 | `llm_max_diff_kb` | `200` | Largest code change sent; bigger ones are cut (the comment says so) |
-| `llm_exclude_paths` | lockfiles, `dist/**`, `build/**`, `coverage/**`, `*.min.js`, `*.map` | Files never sent to the AI (comma-separated) |
+| `llm_exclude_paths` | lockfiles, build output, generated code (`*.g.dart`, `*_pb2.py`, `*.snap`, `**/__generated__/**`, …) | Files never sent to the AI (comma-separated). A PR that changes **only** these gets no AI call: the comment says *nothing to review* |
 | `llm_timeout_seconds` | `120` | How long to wait for the AI |
 | `llm_max_output_tokens` | `4096` | Reply length limit (used by Anthropic only) |
 
@@ -716,6 +740,8 @@ coverage files are auto-detected; Node.js 20; Python dev extra `dev`.
 | Lint says *crash*, not *findings* | Broken linter config | Read the *Run linter* step |
 | Dependency scan misses a known issue | Version ranges in `requirements.txt` | Pin exact versions (`pip freeze`) or use a lockfile |
 | Something works with `enable_cache: false` but not with caching on | A stale or unusual cached install | Set `enable_cache: false` and tell the maintainers; bumping a dependency file also forces a fresh install |
+| CI Result is ❌ but every check looks green | A turned-on check was **skipped** (e.g. coverage after failing tests) or **cancelled** | Read the CI Result table; it names the check and why |
+| AI comment says *"Nothing for the AI to review"* | Every changed file is a lockfile or generated file (`llm_exclude_paths`) | Expected: no AI call was made, so nothing was spent |
 | *"Failed to save: Unable to reserve cache"* warning | Two jobs of the same run tried to save the same cache at once | Normal, nothing to do; one of them saved it |
 | *Upload SARIF* warning about Advanced Security | Private repo without Code Security | Normal, nothing to do |
 | `AI_TOKEN is not set` | Secret missing, not passed (`secrets:`), or PR from a fork / Dependabot | Add the secret and the `secrets:` block |
@@ -801,8 +827,9 @@ jobs that start together in the very first run still each install once.
 
 | Project | What is saved | Saved copy is used only when… | On a match |
 |---|---|---|---|
-| npm (one package) | `node_modules` | `package-lock.json`, `package.json`, OS and exact Node version are identical | `npm ci` is skipped |
-| npm workspaces, pnpm, yarn | The download store | Same lockfile (an older one is used too, as a head start) | Install runs, but doesn't re-download |
+| npm (one package, no install scripts of its own) | `node_modules` | `package-lock.json`, `package.json`, OS and exact Node version are identical | `npm ci` is skipped |
+| npm workspaces, or a `package.json` with `prepare` / `postinstall` / other install scripts | npm's download cache | Same lockfile | `npm ci` runs (so your scripts run), but doesn't re-download |
+| pnpm, yarn | The download store | Same lockfile (an older one is used too, as a head start) | Install runs, but doesn't re-download |
 | Python | The virtualenv | Every `requirements*.txt` / `constraints*.txt` / `pyproject.toml`, pip extras, OS, exact Python version **and week** are identical | `pip install` is skipped |
 
 - **Safe by design:** a saved install is only skipped-to on an *exact* match,
@@ -902,6 +929,9 @@ jobs:
 | `@v1.1.0-rc.1` … `rc.3` | Don't — old test versions from before `v1.0.0`. |
 | `@v1.1.0-rc.4` | Test version of `v1.1.0` (AI review reads every check). Only for testing. |
 | `@v1.2.0-rc.1` | Test version of `v1.2.0` (dependency caching). Only for testing. |
+| `@v1.3.0-rc.1` | Test version of `v1.3.0` (CI Result, AI review skips lockfile-only PRs). Only for testing. |
+| `@v1.3.0-rc.2` | Same, plus: no CI Result comment when the AI review is on. Only for testing. |
+| `@v1.3.0-rc.3` | Same, plus: the AI review's check table uses the CI Result wording. Only for testing. |
 
 A breaking change gets a new major version (`v2`); `v1` keeps working.
 
@@ -930,15 +960,12 @@ Run the unit tests (Node 20+ and bash):
 for t in tests/test_*.mjs; do node "$t"; done; bash tests/test_lib.sh
 ```
 
-Lint the YAML and shell. `self-check.yml` runs actionlint and shellcheck on
-every PR to this repo. Locally:
+Lint the YAML and shell. `self-check.yml` runs actionlint, shellcheck and
+these unit tests on every PR to this repo. Locally:
 
 ```bash
 actionlint
 ```
-
-(`self-check.yml` does not run the unit tests yet, so run them before
-pushing.)
 
 **Adding a language** means adding a branch to the `case` in each action,
 extending `scripts/` and `tests/` if a new report format appears, and adding

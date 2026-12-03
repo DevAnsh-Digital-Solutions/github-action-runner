@@ -22,6 +22,14 @@
 # the PR diff plus every other check's output and comments on the
 # PR). Both are continue-on-error, so they can never block a run.
 #
+# CI Result (always on): a last job that runs after every check, writes one
+# table with every check's outcome, and fails if any turned-on check did not
+# pass. Repos can require just this one status check. It is not a check of its
+# own: it adds no finding, it only reports the checks' job results. The
+# optional PR comment with the same table is enable_summary_comment; it is
+# not posted when enable_llm_review is on, because the AI review comment
+# already carries the same table (one comment per PR, not two).
+#
 # Composite action references below use the full
 # DevAnsh-Digital-Solutions/github-action-runner/... form pinned to a ref,
 # NOT a local `./` path. `uses: ./path` always resolves against whatever is
@@ -36,7 +44,7 @@
 # follow-up work.
 #
 # RELEASE REF: the references below point at this commit's own tag
-# (currently `@v1.2.0-rc.1`), so a consumer calling that tag runs exactly the
+# (currently `@v1.3.0-rc.3`), so a consumer calling that tag runs exactly the
 # actions released with this workflow. Every release or pre-release must bump
 # them to its own tag in the commit that gets tagged (see README →
 # Under the hood → Versions).
@@ -140,10 +148,15 @@ on:
         required: false
         default: 20
       llm_exclude_paths:
-        description: "Comma or newline separated globs of files kept out of the diff sent to the model."
+        description: "Comma or newline separated globs of files kept out of the diff sent to the model (lockfiles, build output, generated code). When a PR changes only such files, the review skips the model call and says so."
         type: string
         required: false
-        default: 'package-lock.json,pnpm-lock.yaml,yarn.lock,poetry.lock,Pipfile.lock,*.min.js,*.map,dist/**,build/**,coverage/**'
+        default: 'package-lock.json,pnpm-lock.yaml,yarn.lock,poetry.lock,Pipfile.lock,uv.lock,*.min.js,*.map,dist/**,build/**,coverage/**,*.g.dart,*.freezed.dart,*_pb2.py,*_pb2.pyi,*.snap,**/__generated__/**'
+      enable_summary_comment:
+        description: "Also post the CI Result table as a PR comment (one comment, updated on each push). Pull requests only. Skipped when enable_llm_review is true, since the AI review comment already shows the same table. Default false: the table is always in the CI Result job's summary."
+        type: boolean
+        required: false
+        default: false
     secrets:
       ai_token:
         description: "API key for the LLM provider, normally the repo's AI_TOKEN secret. Required only when enable_llm_review is true. Map your AI_TOKEN secret to ai_token in the calling job's secrets block, or use secrets: inherit."
@@ -217,14 +230,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.2.0-rc.1
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.3.0-rc.3
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
           python_version: ${{ inputs.python_version }}
           cache: ${{ inputs.enable_cache }}
       - name: Lint
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/lint@v1.2.0-rc.1
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/lint@v1.3.0-rc.3
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
@@ -240,14 +253,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.2.0-rc.1
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.3.0-rc.3
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
           python_version: ${{ inputs.python_version }}
           cache: ${{ inputs.enable_cache }}
       - name: Unit test
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/unit-test@v1.2.0-rc.1
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/unit-test@v1.3.0-rc.3
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
@@ -263,14 +276,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.2.0-rc.1
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.3.0-rc.3
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
           python_version: ${{ inputs.python_version }}
           cache: ${{ inputs.enable_cache }}
       - name: Coverage
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/coverage@v1.2.0-rc.1
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/coverage@v1.3.0-rc.3
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
@@ -289,14 +302,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.2.0-rc.1
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.3.0-rc.3
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
           python_version: ${{ inputs.python_version }}
           cache: ${{ inputs.enable_cache }}
       - name: Dependency scan
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/dependency-scan@v1.2.0-rc.1
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/dependency-scan@v1.3.0-rc.3
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
@@ -318,7 +331,7 @@ jobs:
           # and for the pull_request mode to be able to diff base..head.
           fetch-depth: 0
       - name: Secret scan
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/secret-scan@v1.2.0-rc.1
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/secret-scan@v1.3.0-rc.3
         with:
           working_dir: ${{ inputs.working_dir }}
 
@@ -341,7 +354,7 @@ jobs:
     steps:
       - name: Preflight
         id: preflight
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/llm-review@v1.2.0-rc.1
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/llm-review@v1.3.0-rc.3
         with:
           mode: preflight
           language: ${{ inputs.language }}
@@ -368,7 +381,7 @@ jobs:
           # Full history so the PR diff (base...head) can be computed.
           fetch-depth: 0
       - name: Review
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/llm-review@v1.2.0-rc.1
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/llm-review@v1.3.0-rc.3
         with:
           mode: review
           language: ${{ inputs.language }}
@@ -382,9 +395,50 @@ jobs:
           llm_max_diff_kb: ${{ inputs.llm_max_diff_kb }}
           llm_max_findings: ${{ inputs.llm_max_findings }}
           llm_exclude_paths: ${{ inputs.llm_exclude_paths }}
+          # The on/off flags let the comment's table word each check exactly
+          # as the CI Result table does (e.g. coverage ❌ "did not run
+          # because Unit tests did not pass", not a neutral "not run").
+          lint_enabled: ${{ inputs.enable_lint }}
+          unit_test_enabled: ${{ inputs.enable_unit_test }}
+          coverage_enabled: ${{ inputs.enable_coverage }}
+          dependency_scan_enabled: ${{ inputs.enable_dependency_scan }}
+          secret_scan_enabled: ${{ inputs.enable_secret_scan }}
           lint_result: ${{ needs.lint.result }}
           unit_test_result: ${{ needs.unit-test.result }}
           coverage_result: ${{ needs.coverage.result }}
           dependency_scan_result: ${{ needs.dependency-scan.result }}
           secret_scan_result: ${{ needs.secret-scan.result }}
           coverage_threshold: ${{ inputs.coverage_threshold }}
+
+  # --- One combined result ----------------------------------------------
+  # !cancelled() instead of the implicit success(): it must run when checks
+  # FAILED or were skipped, to report and fail on them. A cancelled run (a
+  # newer push replaced it) reports nothing. The AI review jobs are left out
+  # of `needs` on purpose: they are advisory and must never decide this.
+  ci-result:
+    name: CI Result
+    if: ${{ !cancelled() }}
+    needs: [validate-inputs, lint, unit-test, coverage, dependency-scan, secret-scan]
+    runs-on: ${{ inputs.runner_label }}
+    permissions:
+      contents: read
+      pull-requests: write # only used with enable_summary_comment; never contents: write
+    steps:
+      - name: CI Result
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/ci-result@v1.3.0-rc.3
+        with:
+          validate_result: ${{ needs.validate-inputs.result }}
+          lint_enabled: ${{ inputs.enable_lint }}
+          lint_result: ${{ needs.lint.result }}
+          unit_test_enabled: ${{ inputs.enable_unit_test }}
+          unit_test_result: ${{ needs.unit-test.result }}
+          coverage_enabled: ${{ inputs.enable_coverage }}
+          coverage_result: ${{ needs.coverage.result }}
+          dependency_scan_enabled: ${{ inputs.enable_dependency_scan }}
+          dependency_scan_result: ${{ needs.dependency-scan.result }}
+          secret_scan_enabled: ${{ inputs.enable_secret_scan }}
+          secret_scan_result: ${{ needs.secret-scan.result }}
+          coverage_threshold: ${{ inputs.coverage_threshold }}
+          # Not when the AI review is on: its comment already has this table,
+          # and two bot comments with the same table on one PR is noise.
+          post_comment: ${{ inputs.enable_summary_comment && !inputs.enable_llm_review }}

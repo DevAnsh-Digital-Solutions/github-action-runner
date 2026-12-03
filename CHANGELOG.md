@@ -6,6 +6,68 @@ tag `v1` points at the latest `v1.x.y` (see
 
 ---
 
+## v1.3.0 — not released yet (test version `v1.3.0-rc.3`)
+
+Phase 2 of the improvement plan: one combined result, and no AI spend on
+PRs with nothing to review. Builds on `v1.2.0-rc.1`. Additive: one new input
+with a default, and one new job that needs only permissions consumers
+already grant (`contents: read`, `pull-requests: write`).
+
+- **CI Result job** (always on). Runs last, after every check, even when
+  checks failed. Writes one table to its job summary with every check's
+  outcome and key numbers (findings, test counts, coverage %, vulnerable
+  packages), and **fails when any turned-on check did not pass**: failed,
+  cancelled, or never ran (e.g. coverage skipped because tests failed). The
+  decision uses the jobs' results only; the parsed files only add detail.
+  The advisory AI review is not part of it. Repos can now require this one
+  status check instead of one per check.
+- **`enable_summary_comment`** (default `false`): also posts the CI Result
+  table as one PR comment, edited on each push. Not posted when
+  `enable_llm_review` is on: the AI review comment already shows the same
+  table, so a PR gets one comment, not two (`rc.2`).
+- **The AI review's check table now uses the CI Result wording** (`rc.3`).
+  - A turned-off check reads ➖ "turned off".
+  - A turned-on check that did not pass is ❌ with the reason. For example, Coverage after failing tests now reads ❌ "did not run because Unit tests did not pass" instead of ➖ "not run".
+  - With one comment per PR, that comment no longer looks milder than the check that blocks.
+  - `central-ci.yml` passes the five on/off flags to the AI review. `row()` moved to `check-results.mjs` and is shared.
+- **AI review skips the model call** when every file a PR changes matches
+  `llm_exclude_paths`, e.g. a lockfile-only Dependabot bump. The comment
+  then says there was nothing to review, lists those files, and still shows
+  the check results.
+- **More generated files excluded from the AI review by default:** `uv.lock`,
+  `*.g.dart`, `*.freezed.dart`, `*_pb2.py`, `*_pb2.pyi`, `*.snap`,
+  `**/__generated__/**`.
+- **Fix from the Phase 1 review:** `node_modules` is no longer cached for
+  npm projects whose `package.json` has its own install scripts (`prepare`,
+  `postinstall`, …). A cache hit skips `npm ci` and so skipped those scripts,
+  which can create files outside `node_modules` (a `prepare` that runs
+  `tsc`, generated code, git hooks). Such projects still get npm's download
+  cache. New helper `npm_root_install_scripts` in `scripts/lib.sh`.
+- The check-result parsing that the AI review used moved to a shared
+  `scripts/check-results.mjs`, used by both the AI review and the new
+  `scripts/ci-result.mjs`. New tests: `tests/test_ci-result.mjs` (18),
+  4 more in `tests/test_llm-review.mjs`, 6 more in `tests/test_lib.sh`.
+- `self-check` now also runs every helper-script test suite.
+- Starter templates suggest requiring `pr-checks / CI Result` in branch
+  protection.
+
+### Validation (`v1.3.0-rc.1` to `rc.3`, 2026-12-03)
+
+- `self-check` is green on runner PR #7. That includes the new "Unit tests (helper scripts)" job.
+- **python-private PR #17** (green path):
+  - All 10 checks passed.
+  - With `rc.1`, CI Result was ✅ with "all 5 blocking check(s) passed", and both comments were posted.
+  - With `rc.2`, CI Result stayed ✅.
+- **python-private PR #18** (red path, with a deliberately wrong assertion):
+  - CI Result and Unit Test failed, and Coverage was skipped.
+  - With `rc.1`, the CI Result comment said "2 of 5 blocking check(s) did not pass". Unit tests showed "4 passed, 1 failed", and Coverage said "did not run because Unit tests did not pass".
+  - With `rc.2`, CI Result is still ❌, the AI review comment was updated, and the old CI Result comment was left as it was (the AI review is on).
+  - With `rc.3` (commit `bef0b63`), the AI review table reads Coverage ❌ "did not run because Unit tests did not pass", the same as CI Result. Before, it read ➖ "not run".
+- **python-private PR #19** (only `uv.lock` changed): the AI review comment said "Nothing for the AI to review" and listed the excluded file. It read "no model call", and its verdict came from the checks only. It still worked with `rc.3` (commit `701edbb`), and all 10 checks passed.
+- Not exercised on a real consumer: the `npm_root_install_scripts` path, which means npm with `prepare` or `postinstall`. Unit tests cover it.
+
+---
+
 ## v1.2.0 — not released yet (test version `v1.2.0-rc.1`)
 
 Phase 1 of the improvement plan: faster runs and an easier start. Builds on

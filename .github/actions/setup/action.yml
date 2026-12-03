@@ -14,8 +14,10 @@
 #               skip the install when nothing changed:
 #               npm:  the node_modules folder, keyed on package-lock.json +
 #                     package.json + OS + exact Node version; an exact match
-#                     skips `npm ci` (single-package projects only, see
-#                     npm_uses_workspaces in scripts/lib.sh). Plus npm's
+#                     skips `npm ci` (only for single-package projects with
+#                     no install scripts of their own, see
+#                     npm_uses_workspaces / npm_root_install_scripts in
+#                     scripts/lib.sh). Plus npm's
 #                     download cache via actions/setup-node.
 #               pnpm/yarn: the package manager's download store, keyed on
 #                     the lockfile, so installs don't re-download packages.
@@ -200,12 +202,21 @@ runs:
         } >> "$GITHUB_OUTPUT"
         # node_modules is cached for single-package npm projects only: a
         # workspace install also writes node_modules inside each package,
-        # which the one cached folder would not bring back.
-        if [ "${CACHE}" = "true" ] && [ "${MANAGER}" = "npm" ] && ! npm_uses_workspaces .; then
-          echo "cache_modules=true" >> "$GITHUB_OUTPUT"
-        else
-          echo "cache_modules=false" >> "$GITHUB_OUTPUT"
+        # which the one cached folder would not bring back. Nor for a project
+        # with its own install scripts (prepare, postinstall, ...): a cache
+        # hit skips npm ci and so would skip them, and they can write files
+        # outside node_modules that later steps need.
+        cache_modules="false"
+        if [ "${CACHE}" = "true" ] && [ "${MANAGER}" = "npm" ]; then
+          if npm_uses_workspaces .; then
+            echo "node_modules is not cached: this is an npm workspaces project (npm's download cache is still used)."
+          elif install_scripts="$(npm_root_install_scripts .)"; then
+            echo "node_modules is not cached: package.json has install scripts (${install_scripts}) that npm ci must run (npm's download cache is still used)."
+          else
+            cache_modules="true"
+          fi
         fi
+        echo "cache_modules=${cache_modules}" >> "$GITHUB_OUTPUT"
 
     - name: Cache package store
       if: (inputs.language == 'js' || inputs.language == 'ts') && inputs.cache == 'true' && steps.detect.outputs.manager != 'npm'
