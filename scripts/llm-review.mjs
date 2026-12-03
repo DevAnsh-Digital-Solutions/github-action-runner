@@ -31,7 +31,7 @@
 // provider down, unparseable reply). Findings never change the exit code:
 // this check is advisory.
 
-import { existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
+import { appendFileSync, existsSync, readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { randomBytes } from 'node:crypto';
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
@@ -276,23 +276,44 @@ export function onlyExcludedFiles(diff) {
   return diff.files.length > 0 && diff.excludedFiles.length === diff.files.length;
 }
 
-// renderNothingToReview({checks, diff, meta, enabled}) -> the PR comment body when
-// onlyExcludedFiles() is true: no model call, just the check table and the
-// list of excluded files, so the comment still says why there is no review.
+// Why a review made no model call (renderNothingToReview's `reason`).
+const NO_CALL_REASONS = {
+  // Every changed file is on llm_exclude_paths (lockfiles, generated code).
+  excluded: {
+    model: 'not called: every changed file is a lockfile, generated or build output',
+    quote: 'Nothing for the AI to review: every file this PR changes is on the review exclude list (`llm_exclude_paths`: lockfiles, generated or build output), so no model was called.',
+    list: 'Excluded file(s)',
+  },
+  // enable_skip_unchanged found only skip-listed files (docs, images ...).
+  'docs-only': {
+    model: 'not called: only docs or other skip-listed files changed',
+    quote: 'No AI review: this PR changes only skip-listed files (`skip_unchanged_paths`: docs, images, …), so no model was called. Lint, tests and coverage were not needed; the secret and dependency scans still ran.',
+    list: 'Changed file(s)',
+  },
+};
+
+// renderNothingToReview({checks, diff, meta, enabled, unneeded, reason}) ->
+// the PR comment body when the review makes no model call: the check table
+// and the files, so the comment still says why there is no AI review.
+// reason: 'excluded' (onlyExcludedFiles) or 'docs-only' (skip unchanged).
 // enabled ({lint: bool, ...}, optional): words the table like CI Result.
-export function renderNothingToReview({ checks, diff, meta, enabled, unneeded = false, maxListed = 20 }) {
+export function renderNothingToReview({ checks, diff, meta, enabled, unneeded = false, reason = 'excluded', maxListed = 20 }) {
+  const why = NO_CALL_REASONS[reason];
+  if (!why) throw new Error(`unknown no-call reason '${reason}'`);
+  const files = reason === 'excluded' ? diff.excludedFiles : diff.files;
   const statuses = blockingStatuses(checks, enabled, { unneeded });
   // An empty review: the verdict then follows the real check results only.
   const empty = { sections: Object.fromEntries(SECTION_KEYS.map((k) => [k, { items: [] }])) };
   const v = verdict(statuses, empty);
-  const listed = diff.excludedFiles.slice(0, maxListed).map((f) => `- \`${f.replace(/`/g, '')}\``);
-  const more = diff.excludedFiles.length > maxListed ? [`- …and ${diff.excludedFiles.length - maxListed} more`] : [];
+  const listed = files.slice(0, maxListed).map((f) => `- \`${f.replace(/`/g, '')}\``);
+  const more = files.length > maxListed ? [`- …and ${files.length - maxListed} more`] : [];
   const lines = [
     MARKER, '## 🤖 AI review', '_Advisory only — this never blocks a merge._', '',
     `**Verdict: ${v.icon} ${v.text}** — from the check results only`, '',
-    '> Nothing for the AI to review: every file this PR changes is on the review exclude list (`llm_exclude_paths`: lockfiles, generated or build output), so no model was called.',
+    `**AI model:** ${why.model}.`, '',
+    `> ${why.quote}`,
     '', ...checkTable(statuses),
-    '', `<details><summary>Excluded file(s) (${diff.excludedFiles.length})</summary>`, '', ...listed, ...more, '', '</details>',
+    '', `<details><summary>${why.list} (${files.length})</summary>`, '', ...listed, ...more, '', '</details>',
     '', '---', `<sub>Commit \`${(meta.sha ?? 'unknown').slice(0, 7)}\` · no model call · a new push regenerates this comment.</sub>`,
   ];
   return lines.join('\n');
@@ -330,6 +351,9 @@ export function renderMarkdown({ review, checks, diff, meta, enabled, unneeded =
   const lines = [MARKER, '## 🤖 AI review', '_Advisory only — this never blocks a merge. AI output can be wrong: verify before acting._', ''];
   const counts = SEVERITIES.filter((s) => v.counts[s] > 0).map((s) => `${v.counts[s]} ${s}`).join(' · ');
   lines.push(`**Verdict: ${v.icon} ${v.text}**${counts ? ` — ${counts}` : ''}`);
+  // Say plainly that a model ran, so this comment is never mistaken for the
+  // checks-only one (renderNothingToReview).
+  lines.push('', `**AI model:** \`${String(meta.model ?? 'unknown').replace(/`/g, '')}\` reviewed ${diff.includedFiles.length} of ${diff.files.length} changed file(s).`);
   if (review.summary) lines.push('', ...sanitize(review.summary).split('\n').map((l) => `> ${l}`));
   lines.push('', ...checkTable(statuses));
 
@@ -486,11 +510,17 @@ async function runReview() {
   };
   mkdirSync(outDir, { recursive: true });
 
-  if (onlyExcludedFiles(diff)) {
-    const markdown = renderNothingToReview({ checks, diff, meta, enabled, unneeded });
+  // No model call when there is nothing worth reviewing: a docs-only PR
+  // (skip unchanged decided lint/tests/coverage were not needed), or a PR of
+  // only lockfiles and generated files. The comment still shows the checks.
+  const noCall = unneeded ? 'docs-only' : (onlyExcludedFiles(diff) ? 'excluded' : null);
+  if (noCall) {
+    const markdown = renderNothingToReview({ checks, diff, meta, enabled, unneeded, reason: noCall });
     writeFileSync(join(outDir, 'llm-review.md'), markdown);
-    writeFileSync(join(outDir, 'llm-review.json'), JSON.stringify({ skipped: 'only excluded files changed', excludedFiles: diff.excludedFiles }, null, 2));
-    console.log(`::notice::AI review skipped the model call: all ${diff.files.length} changed file(s) are on the exclude list (llm_exclude_paths).`);
+    writeFileSync(join(outDir, 'llm-review.json'), JSON.stringify({ skipped: noCall, files: noCall === 'excluded' ? diff.excludedFiles : diff.files }, null, 2));
+    console.log(`::notice::AI review skipped the model call (${noCall}): ${diff.files.length} changed file(s).`);
+    if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### AI review: no model call (${noCall})
+`);
     return;
   }
 

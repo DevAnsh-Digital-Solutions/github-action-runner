@@ -530,6 +530,32 @@ test('renderMarkdown: docs-only PR shows not-needed rows, not ❌', () => {
   assert.doesNotMatch(md, /Needs changes/);
 });
 
+test('renderNothingToReview: docs-only reason says the AI did not run and lists the changed files', () => {
+  const docsDiff = prepareDiff('diff --git a/README.md b/README.md\n+x\ndiff --git a/docs/setup.md b/docs/setup.md\n+y', { excludeGlobs: defaultExcludes, maxBytes: 100000 });
+  const checks = checksFixture({
+    lint: { jobResult: 'skipped', data: null },
+    tests: { jobResult: 'skipped', data: null },
+    coverage: { jobResult: 'skipped', data: null },
+  });
+  const md = renderNothingToReview({ checks, diff: docsDiff, meta, enabled: ON, unneeded: true, reason: 'docs-only' });
+  assert.match(md, /\*\*AI model:\*\* not called: only docs or other skip-listed files changed/);
+  assert.match(md, /No AI review: this PR changes only skip-listed files/);
+  assert.match(md, /Changed file\(s\) \(2\)/);
+  assert.match(md, /`docs\/setup\.md`/);
+  assert.match(md, /Looks good/);
+});
+
+test('renderNothingToReview: lockfile reason also says the AI was not called', () => {
+  const diff = prepareDiff(lockOnlyDiff, { excludeGlobs: defaultExcludes, maxBytes: 100000 });
+  assert.match(renderNothingToReview({ checks: checksFixture(), diff, meta }), /\*\*AI model:\*\* not called: every changed file is a lockfile/);
+  assert.throws(() => renderNothingToReview({ checks: checksFixture(), diff, meta, reason: 'nope' }), /unknown no-call reason/);
+});
+
+test('renderMarkdown: says which model ran and how many files it read', () => {
+  const md = renderMarkdown({ review: emptyReview(), checks: checksFixture(), diff: diffFixture(), meta });
+  assert.match(md, /\*\*AI model:\*\* `gpt-x` reviewed \d+ of \d+ changed file\(s\)/);
+});
+
 function fakeGithub(existing = []) {
   const calls = [];
   const fetchImpl = async (url, init) => {

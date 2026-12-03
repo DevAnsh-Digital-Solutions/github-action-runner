@@ -6,7 +6,7 @@ tag `v1` points at the latest `v1.x.y` (see
 
 ---
 
-## v1.4.0 — not released yet (test version `v1.4.0-rc.1`)
+## v1.4.0 — not released yet (test version `v1.4.0-rc.2`)
 
 Phase 3 of the improvement plan: skip the checks a docs-only PR cannot
 affect. It is additive and off by default: two new inputs, no permission
@@ -24,6 +24,13 @@ changes, and nothing changes for `@v1` repos until they opt in.
   *not needed* and do not fail it, so a required CI Result check never leaves a
   docs PR waiting. The AI review table words them the same way, and the
   model is told they were not needed.
+- **No AI model call on a docs-only PR** (`rc.2`). The AI review comment says
+  *AI model: not called: only docs or other skip-listed files changed*, lists
+  the changed files, and keeps the check table. Its verdict comes from the
+  checks, so a secret in a doc still reads *Needs changes*.
+- **Every AI review comment states whether a model ran** (`rc.2`): either
+  *AI model: `gpt-4o` reviewed N of M changed file(s)* or *AI model: not
+  called: …* (docs-only or lockfile-only).
 - **The safe direction is always "run everything":** a file not on the list,
   no changed files, a checkout that is not the PR's merge commit, or a git
   error all mean every check runs (with a warning for the errors). Renames

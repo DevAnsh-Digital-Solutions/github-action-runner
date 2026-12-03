@@ -690,8 +690,11 @@ coverage, since none of them can change. Turn it on with
 - **The secret scan and dependency scan always run.** A key pasted into a
   `.md` file is still a leak.
 - **CI Result passes.** The skipped checks show ⏭️ *not needed*, so a
-  required **CI Result** check never blocks a docs PR. The AI review table
-  shows the same.
+  required **CI Result** check never blocks a docs PR.
+- **No AI call.** With the AI review on, the comment says *AI model: not
+  called* and shows the check table, so you can still see that the scans
+  passed. Every AI review comment starts with an **AI model** line, which says
+  either which model reviewed the PR or why no model was called.
 - **Only pull requests skip.** Pushes, nightly runs and manual runs always run
   everything.
 - **If the changed files can't be listed, every check runs**, and the run
@@ -967,6 +970,7 @@ jobs:
 | `@v1.1.0-rc.1` … `rc.3` | Don't — old test versions from before `v1.0.0`. |
 | `@v1.1.0-rc.4`, `@v1.2.0-rc.1`, `@v1.3.0-rc.1` … `rc.3` | Don't: old test versions, all included in `v1.3.0`. |
 | `@v1.4.0-rc.1` | Test version of `v1.4.0` (skip docs-only PRs). Only for testing. |
+| `@v1.4.0-rc.2` | Same, plus: no AI model call on docs-only PRs, and an *AI model* line in every AI comment. Only for testing. |
 
 A breaking change gets a new major version (`v2`); `v1` keeps working.
 
@@ -1015,7 +1019,7 @@ repo, with both a passing and a deliberately failing PR for every check.
 | 2 | Python: the same five checks | Released in `v1.0.0` |
 | 2+ | Advisory AI review | Released in `v1.0.0` |
 | — | Caching, starter templates, cancel old runs, CI Result, AI review skips lockfile-only PRs | Released in `v1.3.0` |
-| — | Skip lint, tests and coverage on docs-only PRs | Testing (`v1.4.0-rc.1`) |
+| — | Skip lint, tests and coverage on docs-only PRs | Testing (`v1.4.0-rc.2`) |
 | 3 | Flutter | Not started |
 | 4 | Unity | Not started |
 | later | SAST, IaC scan, SBOM | Not started; rules already in [CHECK-POLICY.md](docs/CHECK-POLICY.md) |
