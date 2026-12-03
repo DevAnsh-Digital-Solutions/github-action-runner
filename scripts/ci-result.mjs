@@ -20,25 +20,14 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
-  CHECK_KEYS, CHECK_TITLES, STATE_ICON, cell, checkStatuses, gate, loadChecks, upsertComment,
+  CHECK_KEYS, CHECK_TITLES, cell, checkStatuses, gate, loadChecks, row, upsertComment,
 } from './check-results.mjs';
 
-export const RESULT_MARKER = '<!-- central-ci-result -->';
+// row() lives in check-results.mjs (the AI review words its table the same
+// way); re-exported for existing callers and tests.
+export { row };
 
-// row({enabled, status, problem, hasData}) -> {icon, text}
-// What one check's table row shows. `status` comes from the parsed output
-// (checkStatuses); `problem` is the gate's reason when the check blocks;
-// `hasData` says whether the check's output file was found and parsed.
-export function row({ enabled, status, problem, hasData }) {
-  if (!enabled) return { icon: STATE_ICON.skipped, text: 'turned off' };
-  if (!problem) return { icon: STATE_ICON[status.state] ?? STATE_ICON.pass, text: status.text };
-  // Blocking: always ❌. Keep the parsed detail when there is some (e.g.
-  // "4 passed, 1 failed"), otherwise say why the job did not pass.
-  const text = hasData && status.state === 'fail' ? status.text
-    : hasData ? `${status.text} — but the job ${problem.text}`
-      : problem.text;
-  return { icon: STATE_ICON.fail, text };
-}
+export const RESULT_MARKER = '<!-- central-ci-result -->';
 
 // renderResult({validate, checks, data, meta}) -> {markdown, passed, problems}
 // checks: {lint: {enabled, result}, ...}; data: loadChecks() output.

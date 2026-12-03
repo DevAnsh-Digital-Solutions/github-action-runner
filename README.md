@@ -931,6 +931,7 @@ jobs:
 | `@v1.2.0-rc.1` | Test version of `v1.2.0` (dependency caching). Only for testing. |
 | `@v1.3.0-rc.1` | Test version of `v1.3.0` (CI Result, AI review skips lockfile-only PRs). Only for testing. |
 | `@v1.3.0-rc.2` | Same, plus: no CI Result comment when the AI review is on. Only for testing. |
+| `@v1.3.0-rc.3` | Same, plus: the AI review's check table uses the CI Result wording. Only for testing. |
 
 A breaking change gets a new major version (`v2`); `v1` keeps working.
 

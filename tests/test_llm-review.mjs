@@ -482,6 +482,42 @@ test('renderNothingToReview: caps the file list', () => {
   assert.match(md, /…and 10 more/);
 });
 
+// --- table wording matches CI Result when the on/off flags are known ---
+
+const emptyReview = () => validateReview(good({}), { maxFindings: 10 });
+const ON = { lint: true, tests: true, coverage: true, dependencies: false, secrets: false };
+const testsFailed = () => checksFixture({
+  lint: { jobResult: 'success', data: { total: 0, errors: 0, warnings: 0, findings: [] } },
+  tests: { jobResult: 'failure', data: summarizeTests(JEST, 'jest-results.json') },
+  coverage: { jobResult: 'skipped', data: null },
+});
+
+test('renderMarkdown: with flags, coverage skipped after failing tests is ❌ with the reason', () => {
+  const md = renderMarkdown({ review: emptyReview(), checks: testsFailed(), diff: diffFixture(), meta, enabled: ON });
+  assert.match(md, /\| Coverage \| ❌ \| did not run because Unit tests did not pass \|/);
+  assert.match(md, /\| Dependency scan \| ➖ \| turned off \|/);
+});
+
+test('renderMarkdown: without flags, keeps the plain wording (older callers)', () => {
+  const md = renderMarkdown({ review: emptyReview(), checks: testsFailed(), diff: diffFixture(), meta });
+  assert.match(md, /\| Coverage \| ➖ \| not run/);
+});
+
+test('renderNothingToReview: uses the CI Result wording when flags are given', () => {
+  const diff = prepareDiff(lockOnlyDiff, { excludeGlobs: defaultExcludes, maxBytes: 100000 });
+  const md = renderNothingToReview({ checks: testsFailed(), diff, meta, enabled: ON });
+  assert.match(md, /\| Coverage \| ❌ \| did not run because Unit tests did not pass \|/);
+  assert.match(md, /Needs changes/);
+});
+
+test('renderMarkdown: a turned-off check never counts as failing in the verdict', () => {
+  const clean = checksFixture({ lint: { jobResult: 'success', data: { total: 0, errors: 0, warnings: 0, findings: [] } } });
+  const md = renderMarkdown({ review: emptyReview(), checks: clean, diff: diffFixture(), meta, enabled: ON });
+  // good() carries one medium AI point, so "Review suggested"; what matters
+  // is that the two turned-off scans do not push it to "Needs changes".
+  assert.doesNotMatch(md, /Needs changes/);
+});
+
 function fakeGithub(existing = []) {
   const calls = [];
   const fetchImpl = async (url, init) => {

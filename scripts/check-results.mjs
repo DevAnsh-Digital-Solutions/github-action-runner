@@ -308,6 +308,41 @@ export function gate({ validate, checks }) {
   return { passed: problems.length === 0, problems };
 }
 
+// row({enabled, status, problem, hasData}) -> {state, icon, text}
+// What one check's table row shows. `status` comes from the parsed output
+// (checkStatuses); `problem` is the gate's reason when the check blocks;
+// `hasData` says whether the check's output file was found and parsed.
+export function row({ enabled, status, problem, hasData }) {
+  if (!enabled) return { state: 'skipped', icon: STATE_ICON.skipped, text: 'turned off' };
+  if (!problem) return { state: status.state, icon: STATE_ICON[status.state] ?? STATE_ICON.pass, text: status.text };
+  // Blocking: always ❌. Keep the parsed detail when there is some (e.g.
+  // "4 passed, 1 failed"), otherwise say why the job did not pass.
+  const text = hasData && status.state === 'fail' ? status.text
+    : hasData ? `${status.text} — but the job ${problem.text}`
+      : problem.text;
+  return { state: 'fail', icon: STATE_ICON.fail, text };
+}
+
+// blockingStatuses(data, enabled) -> checkStatuses(data), with each row
+// worded exactly as the CI Result table words it: a turned-off check says
+// so, and a turned-on check that did not pass is ❌ with the reason (e.g.
+// coverage "did not run because Unit tests did not pass"). Used by the AI
+// review comment, so it never reads milder than the check that blocks.
+// enabled: {lint: bool, ...}; without it, the plain checkStatuses(data).
+export function blockingStatuses(data, enabled) {
+  const statuses = checkStatuses(data);
+  if (!enabled) return statuses;
+  const checks = Object.fromEntries(CHECK_KEYS.map((k) => [k, { enabled: Boolean(enabled[k]), result: data[k]?.jobResult ?? '' }]));
+  // validate-inputs passed, or no check would have run to be reviewed.
+  const { problems } = gate({ validate: 'success', checks });
+  const out = {};
+  for (const key of CHECK_KEYS) {
+    const r = row({ enabled: checks[key].enabled, status: statuses[key], problem: problems.find((p) => p.check === key), hasData: Boolean(data[key]?.data) });
+    out[key] = { state: r.state, text: r.text };
+  }
+  return out;
+}
+
 // whyNotPassed(key, result, checks) -> one plain sentence for the table.
 export function whyNotPassed(key, result, checks) {
   if (result === 'failure') return "failed — see that job's summary and log";

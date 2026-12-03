@@ -85,16 +85,16 @@ test('gate: an empty or unknown result never counts as success', () => {
 // --- row and rendering ---
 
 test('row: turned-off, passing, and blocking rows', () => {
-  assert.deepEqual(row({ enabled: false, status: { state: 'skipped', text: '' } }), { icon: '➖', text: 'turned off' });
-  assert.deepEqual(row({ enabled: true, status: { state: 'warn', text: '2 low' }, hasData: true }), { icon: '⚠️', text: '2 low' });
+  assert.deepEqual(row({ enabled: false, status: { state: 'skipped', text: '' } }), { state: 'skipped', icon: '➖', text: 'turned off' });
+  assert.deepEqual(row({ enabled: true, status: { state: 'warn', text: '2 low' }, hasData: true }), { state: 'warn', icon: '⚠️', text: '2 low' });
   const failingWithData = row({ enabled: true, status: { state: 'fail', text: '4 passed, 1 failed' }, problem: { text: 'failed' }, hasData: true });
-  assert.deepEqual(failingWithData, { icon: '❌', text: '4 passed, 1 failed' });
+  assert.deepEqual(failingWithData, { state: 'fail', icon: '❌', text: '4 passed, 1 failed' });
   // Output looked fine but the job itself failed (e.g. an upload step broke).
   const passDataJobFailed = row({ enabled: true, status: { state: 'pass', text: 'no findings' }, problem: { text: 'failed' }, hasData: true });
   assert.equal(passDataJobFailed.icon, '❌');
   assert.match(passDataJobFailed.text, /no findings — but the job failed/);
   const noFile = row({ enabled: true, status: { state: 'skipped', text: 'not run' }, problem: { text: 'did not run (an earlier job failed)' }, hasData: false });
-  assert.deepEqual(noFile, { icon: '❌', text: 'did not run (an earlier job failed)' });
+  assert.deepEqual(noFile, { state: 'fail', icon: '❌', text: 'did not run (an earlier job failed)' });
 });
 
 test('renderResult: all passing', () => {

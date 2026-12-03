@@ -86,6 +86,26 @@ inputs:
     description: "Comma or newline separated globs of files kept out of the diff sent to the model (lockfiles, build output, generated code). A PR that changes only such files gets no model call."
     required: false
     default: 'package-lock.json,pnpm-lock.yaml,yarn.lock,poetry.lock,Pipfile.lock,uv.lock,*.min.js,*.map,dist/**,build/**,coverage/**,*.g.dart,*.freezed.dart,*_pb2.py,*_pb2.pyi,*.snap,**/__generated__/**'
+  lint_enabled:
+    description: "Whether the lint check is turned on (review mode). With all five *_enabled set, the comment's table uses the CI Result wording. Empty: plain wording."
+    required: false
+    default: ''
+  unit_test_enabled:
+    description: "Whether the unit-test check is turned on (review mode). With all five *_enabled set, the comment's table uses the CI Result wording. Empty: plain wording."
+    required: false
+    default: ''
+  coverage_enabled:
+    description: "Whether the coverage check is turned on (review mode). With all five *_enabled set, the comment's table uses the CI Result wording. Empty: plain wording."
+    required: false
+    default: ''
+  dependency_scan_enabled:
+    description: "Whether the dependency-scan check is turned on (review mode). With all five *_enabled set, the comment's table uses the CI Result wording. Empty: plain wording."
+    required: false
+    default: ''
+  secret_scan_enabled:
+    description: "Whether the secret-scan check is turned on (review mode). With all five *_enabled set, the comment's table uses the CI Result wording. Empty: plain wording."
+    required: false
+    default: ''
   lint_result:
     description: "Result of the lint job: success, failure, cancelled or skipped (review mode)."
     required: false
@@ -297,6 +317,11 @@ runs:
         LLM_EXCLUDE_PATHS: ${{ inputs.llm_exclude_paths }}
         LLM_DIFF_FILE: ${{ runner.temp }}/llm-review/pr.diff
         LLM_OUTPUT_DIR: ${{ runner.temp }}/llm-review/out
+        LINT_ENABLED: ${{ inputs.lint_enabled }}
+        UNIT_TEST_ENABLED: ${{ inputs.unit_test_enabled }}
+        COVERAGE_ENABLED: ${{ inputs.coverage_enabled }}
+        DEPENDENCY_SCAN_ENABLED: ${{ inputs.dependency_scan_enabled }}
+        SECRET_SCAN_ENABLED: ${{ inputs.secret_scan_enabled }}
         LINT_RESULT: ${{ inputs.lint_result }}
         LINT_DIR: ${{ runner.temp }}/llm-review/lint
         UNIT_TEST_RESULT: ${{ inputs.unit_test_result }}

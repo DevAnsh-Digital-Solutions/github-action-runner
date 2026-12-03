@@ -37,7 +37,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { callModel, checkToken, resolveConfig, scrub } from './llm-client.mjs';
 import {
-  CHECK_TITLES, STATE_ICON, cell, checkStatuses, loadChecks, sanitize, upsertComment,
+  CHECK_TITLES, STATE_ICON, blockingStatuses, cell, checkStatuses, loadChecks, sanitize, upsertComment,
 } from './check-results.mjs';
 
 // Re-exported so existing callers and tests keep importing them from here.
@@ -276,11 +276,12 @@ export function onlyExcludedFiles(diff) {
   return diff.files.length > 0 && diff.excludedFiles.length === diff.files.length;
 }
 
-// renderNothingToReview({checks, diff, meta}) -> the PR comment body when
+// renderNothingToReview({checks, diff, meta, enabled}) -> the PR comment body when
 // onlyExcludedFiles() is true: no model call, just the check table and the
 // list of excluded files, so the comment still says why there is no review.
-export function renderNothingToReview({ checks, diff, meta, maxListed = 20 }) {
-  const statuses = checkStatuses(checks);
+// enabled ({lint: bool, ...}, optional): words the table like CI Result.
+export function renderNothingToReview({ checks, diff, meta, enabled, maxListed = 20 }) {
+  const statuses = blockingStatuses(checks, enabled);
   // An empty review: the verdict then follows the real check results only.
   const empty = { sections: Object.fromEntries(SECTION_KEYS.map((k) => [k, { items: [] }])) };
   const v = verdict(statuses, empty);
@@ -307,10 +308,11 @@ export function verdict(statuses, review) {
   return { icon: '✅', text: 'Looks good', counts };
 }
 
-// renderMarkdown({review, checks, diff, meta}) -> the PR comment body.
+// renderMarkdown({review, checks, diff, meta, enabled}) -> the PR comment body.
 // meta: {sha, model, provider, repo, serverUrl}
-export function renderMarkdown({ review, checks, diff, meta }) {
-  const statuses = checkStatuses(checks);
+// enabled ({lint: bool, ...}, optional): words the table like CI Result.
+export function renderMarkdown({ review, checks, diff, meta, enabled }) {
+  const statuses = blockingStatuses(checks, enabled);
   const v = verdict(statuses, review);
   const known = new Set([
     ...diff.files,
@@ -424,6 +426,19 @@ async function runPreflight() {
   console.log(`Provider '${config.provider}', model '${config.model}', base URL ${config.baseUrl}.`);
 }
 
+// enabledFromEnv() -> {lint: bool, ...} from LINT_ENABLED etc., or undefined
+// when none is set (an older caller): the table then keeps its plain wording.
+// A value other than true/false is a hard error, never a silent default.
+function enabledFromEnv() {
+  const names = { lint: 'LINT_ENABLED', tests: 'UNIT_TEST_ENABLED', coverage: 'COVERAGE_ENABLED', dependencies: 'DEPENDENCY_SCAN_ENABLED', secrets: 'SECRET_SCAN_ENABLED' };
+  const raw = Object.fromEntries(Object.entries(names).map(([k, n]) => [k, process.env[n] ?? '']));
+  if (Object.values(raw).every((v) => v === '')) return undefined;
+  for (const [k, v] of Object.entries(raw)) {
+    if (v !== 'true' && v !== 'false') fail(`${names[k]} must be 'true' or 'false', got '${v}'`);
+  }
+  return Object.fromEntries(Object.entries(raw).map(([k, v]) => [k, v === 'true']));
+}
+
 async function runReview() {
   const config = configFromEnv();
   if (!config.token) fail('AI_TOKEN is not set (the preflight job should have caught this).');
@@ -462,6 +477,7 @@ async function runReview() {
   for (const [name, c] of Object.entries(checks)) {
     if (c.error) console.log(`::warning::${name}: ${c.error}`);
   }
+  const enabled = enabledFromEnv();
   const meta = {
     sha: process.env.HEAD_SHA, model: config.model, provider: config.provider,
     repo: process.env.GITHUB_REPOSITORY, serverUrl: process.env.GITHUB_SERVER_URL,
@@ -469,7 +485,7 @@ async function runReview() {
   mkdirSync(outDir, { recursive: true });
 
   if (onlyExcludedFiles(diff)) {
-    const markdown = renderNothingToReview({ checks, diff, meta });
+    const markdown = renderNothingToReview({ checks, diff, meta, enabled });
     writeFileSync(join(outDir, 'llm-review.md'), markdown);
     writeFileSync(join(outDir, 'llm-review.json'), JSON.stringify({ skipped: 'only excluded files changed', excludedFiles: diff.excludedFiles }, null, 2));
     console.log(`::notice::AI review skipped the model call: all ${diff.files.length} changed file(s) are on the exclude list (llm_exclude_paths).`);
@@ -502,7 +518,7 @@ async function runReview() {
   }
   if (!review) fail(`the model did not return a valid review after 2 attempts (${lastProblem}). Try a more capable model via llm_model.`);
 
-  const markdown = renderMarkdown({ review, checks, diff, meta });
+  const markdown = renderMarkdown({ review, checks, diff, meta, enabled });
   writeFileSync(join(outDir, 'llm-review.md'), markdown);
   writeFileSync(join(outDir, 'llm-review.json'), JSON.stringify({ review, checks: factsForModel }, null, 2));
   console.log(`Review written to ${join(outDir, 'llm-review.md')} (${markdown.length} characters).`);
