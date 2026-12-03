@@ -46,6 +46,20 @@ already grant (`contents: read`, `pull-requests: write`).
 - Starter templates suggest requiring `pr-checks / CI Result` in branch
   protection.
 
+### Validation (`v1.3.0-rc.1` and `rc.2`, 2026-12-03)
+
+- `self-check` is green on runner PR #7. That includes the new "Unit tests (helper scripts)" job.
+- **python-private PR #17** (green path):
+  - All 10 checks passed.
+  - With `rc.1`, CI Result was ✅ with "all 5 blocking check(s) passed", and both comments were posted.
+  - With `rc.2`, CI Result stayed ✅.
+- **python-private PR #18** (red path, with a deliberately wrong assertion):
+  - CI Result and Unit Test failed, and Coverage was skipped.
+  - With `rc.1`, the CI Result comment said "2 of 5 blocking check(s) did not pass". Unit tests showed "4 passed, 1 failed", and Coverage said "did not run because Unit tests did not pass".
+  - With `rc.2`, CI Result is still ❌, the AI review comment was updated, and the old CI Result comment was left as it was (the AI review is on).
+- **python-private PR #19** (only `uv.lock` changed): the AI review comment said "Nothing for the AI to review" and listed the excluded file. It read "no model call", and its verdict came from the checks only.
+- Not exercised on a real consumer: the `npm_root_install_scripts` path, which means npm with `prepare` or `postinstall`. Unit tests cover it.
+
 ---
 
 ## v1.2.0 — not released yet (test version `v1.2.0-rc.1`)
