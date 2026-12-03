@@ -160,7 +160,10 @@ export function summarizeDependencies(osvText, { maxItems = 25 } = {}) {
 // value may reach the model or the PR comment.
 export function summarizeSecrets(sarifText, { workspace = process.env.GITHUB_WORKSPACE, maxItems = 25 } = {}) {
   const all = extractResults(JSON.parse(sarifText), { workspace });
-  return { total: all.length, findings: all.slice(0, maxItems).map((r) => ({ rule: r.ruleId, file: r.file, line: r.line })) };
+  // files: every flagged file, not just the first maxItems findings, so the AI
+  // review can hold all of them back from the model (llm-review.mjs).
+  const files = [...new Set(all.map((r) => r.file).filter(Boolean))];
+  return { total: all.length, files, findings: all.slice(0, maxItems).map((r) => ({ rule: r.ruleId, file: r.file, line: r.line })) };
 }
 
 export const CHECK_TITLES = { lint: 'Lint', tests: 'Unit tests', coverage: 'Coverage', dependencies: 'Dependency scan', secrets: 'Secret scan' };

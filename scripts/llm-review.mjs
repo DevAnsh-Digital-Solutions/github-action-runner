@@ -27,6 +27,11 @@
 // @mentions defused, link/image targets dropped, file references checked
 // against the real diff) before it is rendered or posted.
 //
+// Committed secrets are kept from the provider in three ways: every file the
+// secret scan flagged is withheld from the diff whole; well-known credential
+// formats are masked in everything sent (redactSecrets); and when the secret
+// scan is on but left no readable report, the model is not called at all.
+//
 // Exits non-zero only on infrastructure failure (bad config, rejected token,
 // provider down, unparseable reply). Findings never change the exit code:
 // this check is advisory.
@@ -62,9 +67,12 @@ const COMMENT_LIMIT = 60000; // GitHub rejects comments over 65,536 characters
 // ---------------------------------------------------------------------------
 
 // globToRegExp(glob) -> RegExp. `*` stays within a path segment, `**` crosses
-// them; a glob with no `/` matches that name at any depth.
+// them; a glob with no `/` matches that name at any depth. A leading `/`
+// anchors the glob at the repo root (`/*.md` is README.md, not docs/x.md).
 export function globToRegExp(glob) {
-  const g = glob.trim();
+  const trimmed = glob.trim();
+  const rooted = trimmed.startsWith('/');
+  const g = rooted ? trimmed.slice(1) : trimmed;
   let re = '';
   for (let i = 0; i < g.length; i += 1) {
     const c = g[i];
@@ -74,7 +82,7 @@ export function globToRegExp(glob) {
     else if (c === '?') re += '[^/]';
     else re += c.replace(/[.+^${}()|[\]\\]/g, '\\$&');
   }
-  return new RegExp(`^${g.includes('/') ? '' : '(?:.*/)?'}${re}$`);
+  return new RegExp(`^${rooted || g.includes('/') ? '' : '(?:.*/)?'}${re}$`);
 }
 
 // splitDiff(diffText) -> [{file, text}], one per `diff --git` section.
@@ -93,15 +101,30 @@ export function splitDiff(diffText) {
   return sections.map((s) => ({ file: s.file, text: s.lines.join('\n') }));
 }
 
-// prepareDiff(diffText, {excludeGlobs, maxBytes}) ->
-//   {text, files, includedFiles, excludedFiles, omittedFiles, truncated}
-// Drops excluded paths (lockfiles, build output), then fills the byte budget
-// section by section. A section that straddles the budget is cut mid-way.
-export function prepareDiff(diffText, { excludeGlobs = [], maxBytes }) {
+// sameFile(a, b) -> true when two repo paths name the same file. The secret
+// scan may report paths relative to working_dir while the diff is relative to
+// the repo root, so a path that ends with the other one counts as a match.
+// Erring towards a match only withholds more from the model.
+export function sameFile(a, b) {
+  return a === b || a.endsWith(`/${b}`) || b.endsWith(`/${a}`);
+}
+
+// prepareDiff(diffText, {excludeGlobs, maxBytes, withholdFiles}) ->
+//   {text, files, includedFiles, excludedFiles, withheldFiles, omittedFiles, truncated}
+// Drops excluded paths (lockfiles, build output) and every file the secret
+// scan flagged (withholdFiles: the whole file, never sent to the model), then
+// fills the byte budget section by section. A section that straddles the
+// budget is cut mid-way.
+export function prepareDiff(diffText, { excludeGlobs = [], maxBytes, withholdFiles = [] }) {
   const excluders = excludeGlobs.map(globToRegExp);
   const all = splitDiff(diffText);
-  const kept = all.filter((s) => !excluders.some((re) => re.test(s.file)));
-  const excludedFiles = all.filter((s) => excluders.some((re) => re.test(s.file))).map((s) => s.file);
+  const excluded = (s) => excluders.some((re) => re.test(s.file));
+  const withheld = (s) => withholdFiles.some((f) => sameFile(s.file, f));
+  // A withheld file is withheld even if it is also excluded: the comment
+  // then says plainly that it was kept from the model for a secret.
+  const withheldFiles = all.filter(withheld).map((s) => s.file);
+  const excludedFiles = all.filter((s) => !withheld(s) && excluded(s)).map((s) => s.file);
+  const kept = all.filter((s) => !withheld(s) && !excluded(s));
   const parts = [];
   const includedFiles = [];
   const omittedFiles = [];
@@ -123,7 +146,64 @@ export function prepareDiff(diffText, { excludeGlobs = [], maxBytes }) {
     }
     truncated = true;
   }
-  return { text: parts.join('\n'), files: all.map((s) => s.file), includedFiles, excludedFiles, omittedFiles, truncated };
+  return { text: parts.join('\n'), files: all.map((s) => s.file), includedFiles, excludedFiles, withheldFiles, omittedFiles, truncated };
+}
+
+// ---------------------------------------------------------------------------
+// Secret masking
+// ---------------------------------------------------------------------------
+
+// Well-known credential formats, masked in everything sent to the model.
+// This is the second line of defence: files the secret scan flagged are
+// withheld whole (prepareDiff), and this catches what the scan missed or
+// what is sent when the scan is off. Patterns are specific on purpose, so
+// ordinary code is not mangled.
+export const SECRET_PATTERNS = [
+  // PEM private key: from BEGIN to END, or to the end of the text if the END
+  // line was cut off. Replaced line by line so diff line numbers still add up.
+  { kind: 'private-key', re: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----[\s\S]*?(?:-----END [A-Z0-9 ]*PRIVATE KEY(?: BLOCK)?-----|$(?![\s\S]))/g, multiline: true },
+  { kind: 'aws-access-key', re: /\b(?:AKIA|ASIA|ABIA|ACCA)[A-Z0-9]{16}\b/g },
+  { kind: 'github-token', re: /\b(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36,}\b/g },
+  { kind: 'github-token', re: /\bgithub_pat_[A-Za-z0-9_]{22,}\b/g },
+  { kind: 'slack-token', re: /\bxox[abposr]-[A-Za-z0-9-]{10,}\b/g },
+  { kind: 'stripe-key', re: /\b[rs]k_(?:live|test)_[A-Za-z0-9]{16,}\b/g },
+  // OpenAI (sk-, sk-proj-) and Anthropic (sk-ant-) API keys.
+  { kind: 'api-key', re: /\bsk-[A-Za-z0-9_-]{20,}\b/g },
+  { kind: 'google-api-key', re: /\bAIza[0-9A-Za-z_-]{35}\b/g },
+  { kind: 'jwt', re: /\beyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g },
+  // user:password@ in a URL: only the password is masked.
+  { kind: 'url-password', re: /(\b[a-z][a-z0-9+.-]*:\/\/[^\s:@/]+:)([^\s@/]+)@/gi, group: 2 },
+  // A quoted literal assigned to a name that ENDS in a credential word, e.g.
+  // DB_PASSWORD = "hunter2hunter2", "apiKey": "abc...", token := "...".
+  // Only the literal is masked, so the model still sees (and flags) the
+  // assignment. Names like tokenizer or password_hint are left alone.
+  {
+    kind: 'credential',
+    re: /(\b[A-Za-z0-9_.-]*?(?:secret|passw(?:or)?d|pwd|token|api[_-]?key|access[_-]?key|private[_-]?key)["']?\s*(?::=|[:=])\s*)(["'])([^"'\s]{8,})\2/gi,
+    group: 3,
+  },
+];
+
+const MASK = (kind) => `[REDACTED:${kind}]`;
+
+// redactSecrets(text) -> {text, count}: every SECRET_PATTERNS match masked.
+export function redactSecrets(text) {
+  let out = String(text ?? '');
+  let count = 0;
+  for (const p of SECRET_PATTERNS) {
+    out = out.replace(p.re, (...m) => {
+      if (m[0].includes('[REDACTED:')) return m[0];
+      count += 1;
+      if (p.multiline) {
+        // Keep each line's diff marker (+, - or space) and the line count.
+        return m[0].split('\n').map((l, i) => (i === 0 ? MASK(p.kind) : `${/^[+\- ]/.test(l) ? l[0] : ''}${MASK(p.kind)}`)).join('\n');
+      }
+      if (p.group === 2) return `${m[1]}${MASK(p.kind)}@`;
+      if (p.group === 3) return `${m[1]}${m[2]}${MASK(p.kind)}${m[2]}`;
+      return MASK(p.kind);
+    });
+  }
+  return { text: out, count };
 }
 
 // ---------------------------------------------------------------------------
@@ -171,6 +251,10 @@ export function buildPrompt({ language, checks, diff, maxFindings, nonce = rando
     '  store or environment variable. Labels in the code are not proof.',
     '- Dependency items take the scanner\'s severity: CRITICAL or HIGH -> high, MEDIUM -> medium, LOW or UNKNOWN -> low.',
     '- Never repeat any part of a secret or credential value; refer to it by file, line and rule only.',
+    '- [REDACTED:<kind>] in the data marks a value that looked like a credential and was removed before you saw it. Treat it as a',
+    '  committed credential of that kind at that file and line (a "high" security item), not as a placeholder in the code.',
+    '- Files listed as withheld were flagged by the secret scan and are not in the diff: do not review their code; the secret-scan',
+    '  findings for them are in the check results.',
     '- severity is one of: high (bug, security issue or breakage), medium, low, info.',
     '- Write plain text. You may use `inline code`. No headings, tables, HTML, images or links.',
     '',
@@ -180,6 +264,7 @@ export function buildPrompt({ language, checks, diff, maxFindings, nonce = rando
   ].join('\n');
 
   const omitted = diff.omittedFiles.length > 0 ? `\nFiles omitted for size: ${diff.omittedFiles.join(', ')}` : '';
+  const withheld = (diff.withheldFiles ?? []).length > 0 ? `\nFiles withheld (secret-scan finding): ${diff.withheldFiles.join(', ')}` : '';
   const user = [
     `Project language: ${language}`,
     '',
@@ -187,8 +272,8 @@ export function buildPrompt({ language, checks, diff, maxFindings, nonce = rando
     '## Results of the automated checks (JSON)',
     JSON.stringify(checks, null, 2),
     '',
-    `## Pull request diff${diff.truncated ? ' (TRUNCATED to fit the size limit)' : ''}${omitted}`,
-    diff.text || '(the diff is empty)',
+    `## Pull request diff${diff.truncated ? ' (TRUNCATED to fit the size limit)' : ''}${omitted}${withheld}`,
+    diff.text || (withheld ? '(every changed file was withheld or excluded)' : '(the diff is empty)'),
     `<<<END ${boundary}`,
   ].join('\n');
   return { system, user };
@@ -276,6 +361,16 @@ export function onlyExcludedFiles(diff) {
   return diff.files.length > 0 && diff.excludedFiles.length === diff.files.length;
 }
 
+// secretScanUnavailable(secrets, enabled) -> true when the secret scan is on
+// but left no readable report (secrets: loadChecks' {jobResult, data}).
+// enabled undefined (an older caller): a scan that was not skipped counts as
+// on. A scan that is off returns false: then only redactSecrets protects the
+// diff, which the README warns about.
+export function secretScanUnavailable(secrets, enabled) {
+  const on = enabled ? enabled.secrets === true : Boolean(secrets?.jobResult) && secrets.jobResult !== 'skipped';
+  return on && !secrets?.data;
+}
+
 // Why a review made no model call (renderNothingToReview's `reason`).
 const NO_CALL_REASONS = {
   // Every changed file is on llm_exclude_paths (lockfiles, generated code).
@@ -288,6 +383,14 @@ const NO_CALL_REASONS = {
   'docs-only': {
     model: 'not called: only docs or other skip-listed files changed',
     quote: 'No AI review: this PR changes only skip-listed files (`skip_unchanged_paths`: docs, images, …), so no model was called. Lint, tests and coverage were not needed; the secret and dependency scans still ran.',
+    list: 'Changed file(s)',
+  },
+  // The secret scan is on but left no readable report (failed before
+  // writing one, cancelled, or skipped). Without it a flagged file cannot be
+  // held back, so the diff is not sent at all: fail closed.
+  'secrets-unavailable': {
+    model: 'not called: the secret scan results are unavailable',
+    quote: 'No AI review: the secret scan is turned on but its results are not available (it did not finish, or its report could not be read). Without them a committed secret could not be held back, so the diff was not sent to the model. The Secret scan row below shows what happened; fix that and push again.',
     list: 'Changed file(s)',
   },
 };
@@ -357,6 +460,8 @@ export function renderMarkdown({ review, checks, diff, meta, enabled, unneeded =
   const scopeNote = [
     `reviewed ${diff.includedFiles.length} of ${diff.files.length} changed file(s)`,
     diff.excludedFiles.length > 0 ? `${diff.excludedFiles.length} excluded by path` : null,
+    (diff.withheldFiles ?? []).length > 0 ? `${diff.withheldFiles.length} withheld because the secret scan flagged them` : null,
+    diff.redacted > 0 ? `${diff.redacted} value(s) that look like credentials masked` : null,
     diff.truncated ? `${diff.omittedFiles.length} omitted / cut for size (raise llm_max_diff_kb)` : null,
   ].filter(Boolean).join(', ');
   const code = (v) => `\`${String(v ?? 'unknown').replace(/`/g, '')}\``;
@@ -480,7 +585,7 @@ async function runReview() {
   if (!diffFile || !existsSync(diffFile)) fail(`diff file '${diffFile ?? ''}' not found`);
 
   const excludeGlobs = (process.env.LLM_EXCLUDE_PATHS ?? '').split(/[\n,]/).map((s) => s.trim()).filter(Boolean);
-  const diff = prepareDiff(readFileSync(diffFile, 'utf8'), { excludeGlobs, maxBytes });
+  const diffText = readFileSync(diffFile, 'utf8');
 
   const checks = loadChecks({
     results: {
@@ -498,11 +603,13 @@ async function runReview() {
       secrets: process.env.SECRETS_DIR,
     },
     threshold,
-    changedFiles: diff.files,
+    changedFiles: splitDiff(diffText).map((s) => s.file),
   });
   for (const [name, c] of Object.entries(checks)) {
     if (c.error) console.log(`::warning::${name}: ${c.error}`);
   }
+  // Every file the secret scan flagged is kept out of what the model sees.
+  const diff = prepareDiff(diffText, { excludeGlobs, maxBytes, withholdFiles: checks.secrets.data?.files ?? [] });
   const enabled = enabledFromEnv();
   // enable_skip_unchanged skipped lint/tests/coverage on a docs-only PR.
   const unneeded = process.env.SKIPPED_UNCHANGED === 'true';
@@ -515,7 +622,11 @@ async function runReview() {
   // No model call when there is nothing worth reviewing: a docs-only PR
   // (skip unchanged decided lint/tests/coverage were not needed), or a PR of
   // only lockfiles and generated files. The comment still shows the checks.
-  const noCall = unneeded ? 'docs-only' : (onlyExcludedFiles(diff) ? 'excluded' : null);
+  // A secret scan that is on but left no readable report means a flagged
+  // file could not be withheld, so nothing is sent (fail closed).
+  const noCall = unneeded ? 'docs-only'
+    : (onlyExcludedFiles(diff) ? 'excluded'
+      : (secretScanUnavailable(checks.secrets, enabled) ? 'secrets-unavailable' : null));
   if (noCall) {
     const markdown = renderNothingToReview({ checks, diff, meta, enabled, unneeded, reason: noCall });
     writeFileSync(join(outDir, 'llm-review.md'), markdown);
@@ -534,7 +645,14 @@ async function runReview() {
     ? { jobResult: UNNEEDED_TEXT }
     : { jobResult: c.jobResult || 'unknown', ...(c.data ?? { output: 'not available' }) }]));
 
-  const prompt = buildPrompt({ language: process.env.LANGUAGE ?? 'unknown', checks: factsForModel, diff, maxFindings });
+  const built = buildPrompt({ language: process.env.LANGUAGE ?? 'unknown', checks: factsForModel, diff, maxFindings });
+  // Mask well-known credential formats in everything the model receives
+  // (diff and check results), including what the secret scan missed.
+  const masked = redactSecrets(built.user);
+  const prompt = { system: built.system, user: masked.text };
+  diff.redacted = masked.count;
+  if (masked.count > 0) console.log(`::notice::AI review: masked ${masked.count} value(s) that look like credentials before calling the model.`);
+  if ((diff.withheldFiles ?? []).length > 0) console.log(`::notice::AI review: withheld ${diff.withheldFiles.length} file(s) the secret scan flagged.`);
   const call = (user) => callModel(config, { system: prompt.system, user }, { timeoutMs, maxOutputTokens });
 
   let review;

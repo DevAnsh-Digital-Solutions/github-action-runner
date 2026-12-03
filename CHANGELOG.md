@@ -6,6 +6,60 @@ tag `v1` points at the latest `v1.x.y` (see
 
 ---
 
+## v1.4.1-rc.1 — unreleased (testing)
+
+Two fixes found when reviewing `v1.4.0`. No new inputs and no permission
+changes. Both only make the workflow do more: fewer PRs skip checks, and
+less is sent to the AI provider.
+
+**Committed secrets no longer reach the AI provider.** Since `v1.0.0` the AI
+review sent the PR diff as it is, so a committed key went to the provider
+(python-private #22 sent a fake AWS key to `gpt-4o`). The prompt only told the
+model not to repeat it. Now:
+
+- **Files the secret scan flagged are withheld whole** from the diff the model
+  sees. Whole files, because the scan's line numbers can point at an earlier
+  commit in the PR. The model still gets the scan's rule, file and line, so it
+  still explains the finding.
+- **Well-known key formats are masked** in everything sent, as
+  `[REDACTED:<kind>]`, including keys the scan missed or with the scan off:
+  private-key blocks, AWS access keys, GitHub, Slack, Stripe, OpenAI and
+  Anthropic tokens, Google API keys, JWTs, passwords in URLs, and quoted values
+  assigned to names ending in `password`, `secret`, `token`, `api_key` and the
+  like. The model is told a masked value is still a committed credential.
+- **Fail closed:** with the secret scan on but no readable report (it crashed,
+  was cancelled or skipped), no model is called. The comment says *AI model:
+  not called: the secret scan results are unavailable*.
+- The **AI model** line counts withheld files and masked values.
+- `summarizeSecrets` now lists every flagged file, not only the first 25
+  findings.
+
+**The docs-only skip list no longer skips code or test data.** `v1.4.0`'s
+default (`*.md`, `docs/**`, `*.png`, …) matched `docs/examples/app.ts`,
+`docs/package-lock.json`, `docs/conf.py`, `tests/fixtures/expected.md`,
+`tests/__snapshots__/a.png`, `src/locales/en.md` and `src/assets/logo.png`, so
+a PR changing only those skipped lint, tests and coverage, and CI Result
+passed. The starter templates turn this on. Now:
+
+- **A leading `/` anchors a glob at the repo root** (`/*.md` is `README.md`,
+  not `docs/x.md`). This applies to `llm_exclude_paths` too.
+- **New default `skip_unchanged_paths`:** Markdown, MDX, reStructuredText,
+  `LICENSE*` and `CODEOWNERS` at the root only; Markdown, MDX,
+  reStructuredText and images inside `docs/` only; issue and PR templates and
+  `.github/CODEOWNERS`.
+- **Test folders never skip, whatever the list says:** a changed file under a
+  folder named `test`, `tests`, `__tests__`, `spec`, `specs`, `fixtures`,
+  `__fixtures__`, `__snapshots__`, `__mocks__` or `testdata` runs every check.
+  The Validate inputs summary says when this forced a full run.
+- The default is kept in `scripts/changed-files.mjs` too, and a test checks
+  the two match.
+
+**Upgrade note:** a repo with its own `skip_unchanged_paths` keeps it, but its
+test-folder files now always run every check. If a key was reviewed by the AI
+before this release and was real, rotate it.
+
+---
+
 ## v1.4.0 — 2026-12-03
 
 Phase 3 of the improvement plan: skip the checks a docs-only PR cannot

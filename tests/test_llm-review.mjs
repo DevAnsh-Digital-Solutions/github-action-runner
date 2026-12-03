@@ -27,7 +27,16 @@ import {
   postComment,
   onlyExcludedFiles,
   renderNothingToReview,
+  redactSecrets,
+  sameFile,
+  secretScanUnavailable,
 } from '../scripts/llm-review.mjs';
+import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { spawn } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
 let failures = 0;
 const queue = [];
@@ -598,6 +607,229 @@ test('postComment: never edits a human\'s comment that merely quotes the marker'
 test('postComment: an API failure throws a message without the token', async () => {
   const fetchImpl = async () => ({ ok: false, status: 403, text: async () => 'Resource not accessible by integration t0ken' });
   await assert.rejects(postComment('x', { repo: 'o/r', prNumber: '5', token: 't0ken', fetchImpl }), (e) => /HTTP 403/.test(e.message) && !e.message.includes('t0ken'));
+});
+
+// ---------------------------------------------------------------------------
+// Committed secrets never reach the provider (v1.4.1)
+// ---------------------------------------------------------------------------
+
+// Fake credentials, built from pieces so this file is not itself a finding.
+const FAKE = {
+  aws: `AKIA${'ZXCVBNMASDFGHJKL'}`,
+  ghp: `ghp_${'a1B2c3D4e5F6g7H8i9J0k1L2m3N4o5P6q7R8'}`,
+  pat: `github_pat_${'11ABCDEFG0123456789_abcdefghijklmnopqrstuvwxyz'}`,
+  slack: `xoxb-${'123456789012-abcdefghijkl'}`,
+  openai: `sk-proj-${'abcdefghijklmnopqrstuvwxyz012345'}`,
+  anthropic: `sk-ant-${'api03-abcdefghijklmnopqrstuvwxyz'}`,
+  google: `AIza${'SyA1234567890abcdefghijklmnopqrstuv'}`,
+  stripe: `sk_live_${'abcdefghijklmnop1234'}`,
+  jwt: `eyJ${'hbGciOiJIUzI1NiJ9'}.eyJ${'zdWIiOiIxMjM0NTY3ODkwIn0'}.${'dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U'}`,
+  pw: `hunter2${'hunter2'}`,
+  pemBody: `MIIEow${'IBAAKCAQEA7fakefakefakefakefake'}`,
+};
+const PEM = [`-----BEGIN RSA ${'PRIVATE KEY'}-----`, FAKE.pemBody, 'AAAAB3NzaC1yc2EAAAADAQABAAABAQ', `-----END RSA ${'PRIVATE KEY'}-----`];
+
+test('redactSecrets: masks each well-known credential format', () => {
+  const text = [
+    `+aws_key = ${FAKE.aws}`,
+    `+gh = ${FAKE.ghp} and ${FAKE.pat}`,
+    `+slack ${FAKE.slack}`,
+    `+openai ${FAKE.openai} anthropic ${FAKE.anthropic}`,
+    `+google ${FAKE.google} stripe ${FAKE.stripe}`,
+    `+jwt ${FAKE.jwt}`,
+    `+DB_PASSWORD = "${FAKE.pw}"`,
+    `+url = "postgres://admin:${FAKE.pw}@db:5432/x"`,
+  ].join('\n');
+  const r = redactSecrets(text);
+  for (const [k, v] of Object.entries(FAKE)) if (k !== 'pemBody') assert.ok(!r.text.includes(v), `${k} still present`);
+  assert.match(r.text, /\[REDACTED:aws-access-key\]/);
+  assert.match(r.text, /DB_PASSWORD = "\[REDACTED:credential\]"/);
+  assert.match(r.text, /postgres:\/\/admin:\[REDACTED:url-password\]@db/);
+  assert.ok(r.count >= 11, `count ${r.count}`);
+});
+
+test('redactSecrets: a private key block is masked line by line, keeping diff markers and line count', () => {
+  const diffLines = ['@@ -0,0 +1,6 @@', '+key = """', ...PEM.map((l) => `+${l}`), '+"""'];
+  const r = redactSecrets(diffLines.join('\n'));
+  assert.ok(!r.text.includes(FAKE.pemBody));
+  assert.ok(!r.text.includes('AAAAB3Nza'));
+  const out = r.text.split('\n');
+  assert.equal(out.length, diffLines.length);
+  assert.ok(out.slice(3, 6).every((l) => l === '+[REDACTED:private-key]'), out.join('|'));
+  // A block whose END line was cut off is masked to the end of the text.
+  const cut = redactSecrets(`+${PEM[0]}\n+${PEM[1]}`);
+  assert.ok(!cut.text.includes(FAKE.pemBody));
+});
+
+test('redactSecrets: ordinary code is left alone', () => {
+  const code = [
+    'tokenizer = "bert-base-uncased"',
+    'password_hint = "your pet name"',
+    'if password == "": return None',
+    'const token = req.headers["authorization"];',
+    'skip = "sk-1"',
+    'ASK_AKIA = 3',
+    'git@github.com:org/repo.git',
+    'https://example.com/path@v1',
+  ].join('\n');
+  const r = redactSecrets(code);
+  assert.equal(r.text, code);
+  assert.equal(r.count, 0);
+});
+
+test('sameFile: exact, or one path ends with the other', () => {
+  assert.equal(sameFile('src/a.py', 'src/a.py'), true);
+  assert.equal(sameFile('app/src/a.py', 'src/a.py'), true);
+  assert.equal(sameFile('src/a.py', 'app/src/a.py'), true);
+  assert.equal(sameFile('src/a.py', 'src/aa.py'), false);
+  assert.equal(sameFile('xsrc/a.py', 'src/a.py'), false);
+});
+
+const SECRET_DIFF = [
+  'diff --git a/src/app.py b/src/app.py',
+  '+++ b/src/app.py',
+  '+def add(a, b):',
+  '+    return a + b',
+  'diff --git a/src/ci_fixture/settings.py b/src/ci_fixture/settings.py',
+  '+++ b/src/ci_fixture/settings.py',
+  `+AWS_ACCESS_KEY_ID = "${FAKE.aws}"`,
+  'diff --git a/package-lock.json b/package-lock.json',
+  '+lock',
+].join('\n');
+
+test('prepareDiff: a file the secret scan flagged is withheld whole, before the size budget', () => {
+  const d = prepareDiff(SECRET_DIFF, { excludeGlobs: ['package-lock.json'], maxBytes: 100000, withholdFiles: ['src/ci_fixture/settings.py'] });
+  assert.deepEqual(d.withheldFiles, ['src/ci_fixture/settings.py']);
+  assert.deepEqual(d.includedFiles, ['src/app.py']);
+  assert.deepEqual(d.excludedFiles, ['package-lock.json']);
+  assert.ok(!d.text.includes(FAKE.aws));
+  assert.ok(!d.text.includes('settings.py'));
+  assert.equal(d.files.length, 3);
+});
+
+test('summarizeSecrets: lists every flagged file, beyond the findings cap', () => {
+  const many = JSON.stringify({ version: '2.1.0', runs: [{ results: Array.from({ length: 30 }, (_, i) => ({
+    ruleId: 'generic-api-key', message: { text: 'x' },
+    locations: [{ physicalLocation: { artifactLocation: { uri: `src/f${i}.py` }, region: { startLine: 1 } } }],
+  })) }] });
+  const s = summarizeSecrets(many, { workspace: '/w' });
+  assert.equal(s.findings.length, 25);
+  assert.equal(s.files.length, 30);
+});
+
+test('buildPrompt: names withheld files and explains [REDACTED] markers', () => {
+  const d = prepareDiff(SECRET_DIFF, { maxBytes: 100000, withholdFiles: ['src/ci_fixture/settings.py'] });
+  const p = buildPrompt({ language: 'python', checks: {}, diff: d, maxFindings: 5, nonce: 'n' });
+  assert.match(p.user, /Files withheld \(secret-scan finding\): src\/ci_fixture\/settings\.py/);
+  assert.match(p.system, /\[REDACTED:<kind>\]/);
+  assert.match(p.system, /withheld/);
+});
+
+test('secretScanUnavailable: on without a report fails closed; off or with a report does not', () => {
+  const on = { lint: true, tests: true, coverage: true, dependencies: true, secrets: true };
+  const off = { ...on, secrets: false };
+  const report = { total: 0, files: [], findings: [] };
+  assert.equal(secretScanUnavailable({ jobResult: 'failure', data: null }, on), true);
+  assert.equal(secretScanUnavailable({ jobResult: 'cancelled', data: null }, on), true);
+  assert.equal(secretScanUnavailable({ jobResult: 'skipped', data: null }, on), true);
+  assert.equal(secretScanUnavailable({ jobResult: 'failure', data: report }, on), false);
+  assert.equal(secretScanUnavailable({ jobResult: 'skipped', data: null }, off), false);
+  // Older caller without the flags: a scan that was not skipped counts as on.
+  assert.equal(secretScanUnavailable({ jobResult: 'failure', data: null }, undefined), true);
+  assert.equal(secretScanUnavailable({ jobResult: 'skipped', data: null }, undefined), false);
+});
+
+test('renderNothingToReview: secrets-unavailable says the diff was not sent', () => {
+  const md = renderNothingToReview({ checks: cleanChecks(), diff: diffFixture(), meta, reason: 'secrets-unavailable' });
+  assert.match(md, /\*\*AI model:\*\* not called: the secret scan results are unavailable/);
+  assert.match(md, /diff was not sent to the model/);
+});
+
+test('renderMarkdown: the AI model line counts withheld files and masked values', () => {
+  const d = prepareDiff(SECRET_DIFF, { maxBytes: 100000, withholdFiles: ['src/ci_fixture/settings.py'] });
+  d.redacted = 2;
+  const md = renderMarkdown({ review: emptyReview(), checks: cleanChecks(), diff: d, meta });
+  assert.match(md, /1 withheld because the secret scan flagged them/);
+  assert.match(md, /2 value\(s\) that look like credentials masked/);
+});
+
+// End to end: run the real `review` command against a local fake provider
+// and check what it was sent.
+const SCRIPT = fileURLToPath(new URL('../scripts/llm-review.mjs', import.meta.url));
+const REPLY = JSON.stringify({ choices: [{ message: { content: JSON.stringify(good({})) } }] });
+
+async function runReviewCli({ diff, sarif, secretResult = 'failure', secretsEnabled = 'true' }) {
+  const bodies = [];
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      bodies.push(body);
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(REPLY);
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const dir = mkdtempSync(join(tmpdir(), 'llmr-'));
+  writeFileSync(join(dir, 'pr.diff'), diff);
+  mkdirSync(join(dir, 'secrets'));
+  if (sarif) writeFileSync(join(dir, 'secrets', 'secret-scan.sarif'), sarif);
+  const env = {
+    PATH: process.env.PATH, SYSTEMROOT: process.env.SYSTEMROOT,
+    LLM_PROVIDER: 'openai-compatible', LLM_BASE_URL: `http://127.0.0.1:${server.address().port}`, LLM_MODEL: 'fake', AI_TOKEN: 'tok',
+    LLM_MAX_FINDINGS: '5', LLM_MAX_DIFF_KB: '100', LLM_TIMEOUT_SECONDS: '10', LLM_MAX_OUTPUT_TOKENS: '1000', COVERAGE_THRESHOLD: '80',
+    LLM_OUTPUT_DIR: join(dir, 'out'), LLM_DIFF_FILE: join(dir, 'pr.diff'), LLM_EXCLUDE_PATHS: 'package-lock.json',
+    LINT_ENABLED: 'false', UNIT_TEST_ENABLED: 'false', COVERAGE_ENABLED: 'false', DEPENDENCY_SCAN_ENABLED: 'false', SECRET_SCAN_ENABLED: secretsEnabled,
+    LINT_RESULT: 'skipped', UNIT_TEST_RESULT: 'skipped', COVERAGE_RESULT: 'skipped', DEPENDENCY_SCAN_RESULT: 'skipped', SECRET_SCAN_RESULT: secretResult,
+    SECRETS_DIR: join(dir, 'secrets'), GITHUB_WORKSPACE: '/w', LANGUAGE: 'python',
+  };
+  const child = spawn(process.execPath, [SCRIPT, 'review'], { env });
+  let out = '';
+  child.stdout.on('data', (c) => { out += c; });
+  child.stderr.on('data', (c) => { out += c; });
+  const code = await new Promise((r) => child.on('close', r));
+  server.close();
+  const md = readFileSync(join(dir, 'out', 'llm-review.md'), 'utf8');
+  return { code, out, bodies, md };
+}
+
+const SCAN_FINDS_SETTINGS = JSON.stringify({ version: '2.1.0', runs: [{ results: [{
+  ruleId: 'aws-access-token', message: { text: 'redacted' },
+  locations: [{ physicalLocation: { artifactLocation: { uri: 'src/ci_fixture/settings.py' }, region: { startLine: 1 } } }],
+}] }] });
+const SCAN_CLEAN = JSON.stringify({ version: '2.1.0', runs: [{ results: [] }] });
+
+test('review CLI: a flagged file never reaches the provider, and the comment says it was withheld', async () => {
+  const r = await runReviewCli({ diff: SECRET_DIFF, sarif: SCAN_FINDS_SETTINGS });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.bodies.length, 1);
+  assert.ok(!r.bodies[0].includes(FAKE.aws), 'the AWS key was sent');
+  assert.ok(r.bodies[0].includes('def add'), 'the clean file should still be reviewed');
+  assert.match(r.md, /1 withheld because the secret scan flagged them/);
+});
+
+test('review CLI: a key the scan missed is masked before it is sent', async () => {
+  const diff = ['diff --git a/src/app.py b/src/app.py', '+++ b/src/app.py', `+client = make(key="${FAKE.openai}", gh="${FAKE.ghp}")`].join('\n');
+  const r = await runReviewCli({ diff, sarif: SCAN_CLEAN, secretResult: 'success' });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.bodies.length, 1);
+  assert.ok(!r.bodies[0].includes(FAKE.openai) && !r.bodies[0].includes(FAKE.ghp), 'a key was sent');
+  assert.match(r.bodies[0], /REDACTED:api-key/);
+  assert.match(r.md, /2 value\(s\) that look like credentials masked/);
+});
+
+test('review CLI: with the secret scan off, known formats are still masked', async () => {
+  const r = await runReviewCli({ diff: SECRET_DIFF, sarif: null, secretResult: 'skipped', secretsEnabled: 'false' });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.bodies.length, 1);
+  assert.ok(!r.bodies[0].includes(FAKE.aws), 'the AWS key was sent');
+});
+
+test('review CLI: secret scan on but no report means no model call (fail closed)', async () => {
+  const r = await runReviewCli({ diff: SECRET_DIFF, sarif: null, secretResult: 'failure' });
+  assert.equal(r.code, 0, r.out);
+  assert.equal(r.bodies.length, 0, 'the model was called');
+  assert.match(r.md, /not called: the secret scan results are unavailable/);
 });
 
 for (const { name, fn } of queue) {
