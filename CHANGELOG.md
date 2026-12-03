@@ -6,7 +6,7 @@ tag `v1` points at the latest `v1.x.y` (see
 
 ---
 
-## v1.4.0 — not released yet (test version `v1.4.0-rc.3`)
+## v1.4.0 — 2026-12-03
 
 Phase 3 of the improvement plan: skip the checks a docs-only PR cannot
 affect. It is additive and off by default: two new inputs, no permission
@@ -50,8 +50,9 @@ changes, and nothing changes for `@v1` repos until they opt in.
   (workflow / calling job / check) and why `CI / CI / …` happens. A repo
   already requiring `pr-checks / CI Result` that copies the new template
   must update its branch rule. Nothing changes in `central-ci.yml`.
-- Starter templates will turn it on (`enable_skip_unchanged: true`) when
-  `v1.4.0` is released and `v1` moves. Until then `@v1` doesn't know the input.
+- The starter templates turn it on (`enable_skip_unchanged: true`) for their
+  PR job. Repos that already copied a template keep it off until they add
+  the line.
 
 ### Validation (`v1.4.0-rc.1` to `rc.3`, 2026-12-03)
 
@@ -64,7 +65,7 @@ All on python-private PRs into `release/v1.4-test`, with `enable_skip_unchanged:
   - With `rc.2`, the comment said *AI model: not called* and listed "Changed file(s) (2)".
 - **#21, docs and code** (`README.md` and a `.py` file): every check ran and passed. With `rc.3`, the comment showed *AI model: `gpt-4o` via `openai-compatible` reviewed 2 of 2 changed file(s)* once at the top, and the footer no longer repeats it.
 - **#22, docs with a fake AWS key:** lint, tests and coverage were skipped, but Secret Scan failed and CI Result failed, so the scans still run on docs-only PRs. The AI comment said *not called* with *Needs changes* from the checks.
-- Still to confirm: `self-check` on the runner PR, and the full green run of python-private `release/v1.4-test` → `main`.
+- `self-check` was green on runner PR #9 (actionlint, shellcheck, unit tests), and python-private #23 (`release/v1.4-test` → `main`) ran every check green.
 
 ---
 

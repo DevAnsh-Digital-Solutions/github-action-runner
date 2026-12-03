@@ -4,6 +4,7 @@
 # "CHANGE ME" are the only ones most projects need to touch. It follows the
 # org policy (docs/CHECK-POLICY.md in github-action-runner):
 #   - every PR:            lint, unit tests, coverage, dependency scan, secret scan
+#                          (a PR changing only docs/images skips lint, tests and coverage)
 #   - PRs into main:       the same, plus the advisory AI review
 #   - push to main:        secret scan again (catches a secret pushed without a PR)
 #   - every night:         dependency scan (catches newly published advisories)
@@ -47,6 +48,7 @@ jobs:
       language: js                     # CHANGE ME to ts for a TypeScript project
       working_dir: .                   # CHANGE ME if package.json is in a subfolder
       coverage_threshold: 80           # CHANGE ME to your team's minimum
+      enable_skip_unchanged: true      # docs-only PRs skip lint, tests and coverage (scans still run)
       # AI review: comments only, never blocks. Delete these 3 lines (and
       # the secrets block) if you don't use it.
       enable_llm_review: ${{ github.base_ref == 'main' }}
