@@ -6,7 +6,10 @@ tag `v1` points at the latest `v1.x.y` (see
 
 ---
 
-## v1.4.1-rc.1 — unreleased (testing)
+## v1.4.1 — 2026-12-04
+
+Released from `v1.4.1-rc.1` with no code changes; only the internal refs
+moved to `@v1.4.1`. `v1` now points here.
 
 Two fixes found when reviewing `v1.4.0`. No new inputs and no permission
 changes. Both only make the workflow do more: fewer PRs skip checks, and

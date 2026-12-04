@@ -17,7 +17,7 @@ the checks you want, and get:
 All the check logic lives here, so every repo gets the same behaviour, and fixes
 reach everyone at once.
 
-**Current version: `v1`** (= `v1.4.0`). Use `@v1` in your `ci.yml`.
+**Current version: `v1`** (= `v1.4.1`). Use `@v1` in your `ci.yml`.
 
 ---
 
@@ -1023,14 +1023,15 @@ jobs:
 | Use | When |
 |---|---|
 | `@v1` | **Recommended.** Always the latest `v1.x.y`; you get fixes automatically. |
-| `@v1.4.0` | You want nothing to change until you update it yourself (latest release). Its docs-only skip list is too broad and its AI review sends committed secrets: prefer `@v1.4.1` once released. |
-| `@v1.4.1-rc.1` | Test version of `v1.4.1`: narrower skip list, test folders never skip, secrets kept from the AI. |
+| `@v1.4.1` | You want nothing to change until you update it yourself (latest release). |
+| `@v1.4.0` | Don't: its docs-only skip list skips code and test data, and its AI review sends committed secrets to the provider. Fixed in `v1.4.1`. |
 | `@v1.3.0` | Previous release; no skipping on docs-only PRs. |
 | `@v1.0.0` | Previous release; no CI Result, caching or the AI review's scan rows. |
 | `@main` | Don't — it can change at any time. |
 | `@v1.1.0-rc.1` … `rc.3` | Don't — old test versions from before `v1.0.0`. |
 | `@v1.1.0-rc.4`, `@v1.2.0-rc.1`, `@v1.3.0-rc.1` … `rc.3` | Don't: old test versions, all included in `v1.3.0`. |
 | `@v1.4.0-rc.1` … `rc.3` | Don't: old test versions, all included in `v1.4.0`. |
+| `@v1.4.1-rc.1` | Don't: old test version, included in `v1.4.1`. |
 
 A breaking change gets a new major version (`v2`); `v1` keeps working.
 
@@ -1080,7 +1081,7 @@ repo, with both a passing and a deliberately failing PR for every check.
 | 2+ | Advisory AI review | Released in `v1.0.0` |
 | — | Caching, starter templates, cancel old runs, CI Result, AI review skips lockfile-only PRs | Released in `v1.3.0` |
 | — | Skip lint, tests and coverage on docs-only PRs | Released in `v1.4.0` |
-| — | Fixes: narrower docs-only skip list, secrets kept from the AI | Testing as `v1.4.1-rc.1` |
+| — | Fixes: narrower docs-only skip list, secrets kept from the AI | Released in `v1.4.1` |
 | 3 | Flutter | Not started |
 | 4 | Unity | Not started |
 | later | SAST, IaC scan, SBOM | Not started; rules already in [CHECK-POLICY.md](docs/CHECK-POLICY.md) |
