@@ -9,11 +9,11 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
-import { classify, parseGlobs, summaryLines } from '../scripts/changed-files.mjs';
+import { DEFAULT_SKIP_PATHS, classify, inTestFolder, parseGlobs, summaryLines } from '../scripts/changed-files.mjs';
 
 const SCRIPT = fileURLToPath(new URL('../scripts/changed-files.mjs', import.meta.url));
-// Keep in step with skip_unchanged_paths' default in central-ci.yml.
-const DEFAULTS = parseGlobs('*.md,*.mdx,*.rst,docs/**,LICENSE,LICENSE.*,CODEOWNERS,.github/ISSUE_TEMPLATE/**,*.png,*.jpg,*.jpeg,*.gif,*.webp');
+const WORKFLOW = fileURLToPath(new URL('../.github/workflows/central-ci.yml', import.meta.url));
+const DEFAULTS = parseGlobs(DEFAULT_SKIP_PATHS);
 
 let failures = 0;
 let count = 0;
@@ -60,12 +60,52 @@ test('classify: dependency and CI files are not on the default list', () => {
   }
 });
 
-test('classify: nested markdown and a licence variant match', () => {
-  assert.equal(classify(['packages/api/CHANGELOG.md', 'LICENSE.txt', '.github/ISSUE_TEMPLATE/bug.yml'], DEFAULTS).skip, true);
+test('default list: matches the skip_unchanged_paths default in central-ci.yml', () => {
+  const m = readFileSync(WORKFLOW, 'utf8').match(/\n {6}skip_unchanged_paths:\r?\n[\s\S]*?default: '([^']*)'/);
+  assert.ok(m, 'skip_unchanged_paths default not found');
+  assert.equal(m[1], DEFAULT_SKIP_PATHS);
 });
 
-test('classify: docs/** only matches the top-level docs folder', () => {
-  assert.equal(classify(['src/docs/build.py'], DEFAULTS).skip, false);
+test('classify: root docs, docs/ markdown and images, licence and templates skip', () => {
+  const files = ['README.md', 'CHANGELOG.md', 'LICENSE.txt', 'CODEOWNERS', '.github/CODEOWNERS', '.github/ISSUE_TEMPLATE/bug.yml',
+    '.github/pull_request_template.md', 'docs/guide/setup.rst', 'docs/img/arch.webp'];
+  assert.equal(classify(files, DEFAULTS).skip, true);
+});
+
+test('classify: code, data and lockfiles under docs/ run every check', () => {
+  for (const f of ['docs/examples/app.ts', 'docs/package-lock.json', 'docs/conf.py', 'docs/requirements.txt', 'docs/Makefile']) {
+    assert.equal(classify(['README.md', f], DEFAULTS).skip, false, f);
+  }
+});
+
+test('classify: markdown and images outside the root and docs/ run every check', () => {
+  for (const f of ['src/locales/en.md', 'src/assets/logo.png', 'packages/api/CHANGELOG.md', 'app/static/hero.jpg', 'src/docs/build.py']) {
+    assert.equal(classify([f], DEFAULTS).skip, false, f);
+  }
+});
+
+test('classify: test folders never skip, even when the list matches them', () => {
+  for (const f of ['tests/fixtures/expected.md', 'tests/__snapshots__/a.png', 'docs/tests/x.md', 'src/__tests__/README.md', 'spec/data.md', 'pkg/testdata/in.md']) {
+    assert.equal(classify([f], DEFAULTS).skip, false, f);
+  }
+  // A custom list that names the fixture outright still runs everything.
+  const r = classify(['tests/fixtures/expected.md'], parseGlobs('**/*.md,tests/**'));
+  assert.equal(r.skip, false);
+  assert.deepEqual(r.forced, ['tests/fixtures/expected.md']);
+});
+
+test('inTestFolder: folders only, case ignored, not the file name', () => {
+  assert.equal(inTestFolder('Tests/a.md'), true);
+  assert.equal(inTestFolder('test.md'), false);
+  assert.equal(inTestFolder('docs/testing.md'), false);
+  assert.equal(inTestFolder('src/contest/a.md'), false);
+});
+
+test('globs: a leading / anchors at the repo root', () => {
+  assert.equal(classify(['README.md'], parseGlobs('/*.md')).skip, true);
+  assert.equal(classify(['docs/a.md'], parseGlobs('/*.md')).skip, false);
+  // Without the /, a pattern with no other / still matches at any depth.
+  assert.equal(classify(['docs/a.md'], parseGlobs('*.md')).skip, true);
 });
 
 test('summaryLines: lists skipped files, caps the list, escapes backticks', () => {
@@ -78,6 +118,12 @@ test('summaryLines: lists skipped files, caps the list, escapes backticks', () =
 
 test('summaryLines: names a file that forces a full run', () => {
   assert.match(summaryLines(classify(['README.md', 'src/x.ts'], DEFAULTS)).join('\n'), /1 of 2 .*`src\/x\.ts`/);
+});
+
+test('summaryLines: says when a test folder forced the full run', () => {
+  const text = summaryLines(classify(['README.md', 'tests/fixtures/a.md'], parseGlobs('**/*.md'))).join('\n');
+  assert.match(text, /in a test folder/);
+  assert.match(text, /tests\/fixtures\/a\.md/);
 });
 
 test('CLI decide: writes skip and changed to GITHUB_OUTPUT', () => {

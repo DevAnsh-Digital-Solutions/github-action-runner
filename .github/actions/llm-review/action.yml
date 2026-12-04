@@ -12,7 +12,10 @@
 #                    coverage report, osv-scanner JSON, and the secret scan's
 #                    rule/file/line only — never a secret's value or message)
 #                    plus the PR diff, asks the model for a
-#                    structured review, and publishes it as one PR comment
+#                    structured review (files the secret scan flagged are
+#                    withheld from the diff, well-known credential formats are
+#                    masked, and no model is called when the secret scan is on
+#                    but left no readable report), and publishes it as one PR comment
 #                    (created once, updated on each push, with a checkbox per
 #                    point) and in the job summary.
 #       The review is ADVISORY: it never changes any other check's result, and

@@ -593,8 +593,9 @@ AI model: gpt-4o via openai-compatible reviewed 5 of 6 changed file(s), 1 exclud
 - The AI must turn every concern into a checkbox item, and must flag anything
   that looks like a credential as **High** — even if the code says it's fake.
 - The **AI model** line says, once, which model read how many files. When no
-  model was called (a docs-only or lockfile-only PR), it says *not called* and
-  why.
+  model was called (a docs-only or lockfile-only PR, or the secret scan left
+  no report), it says *not called* and why. It also says how many files were
+  withheld for a secret-scan finding and how many key-like values were masked.
 - Each point is a **checkbox** you can tick as you fix it.
 - There is **one comment per PR**. Each new push **edits** that same comment
   (it shows "edited"); GitHub does not send a notification for edits, and
@@ -607,6 +608,22 @@ AI model: gpt-4o via openai-compatible reviewed 5 of 6 changed file(s), 1 exclud
   choose. Check that your clients' contracts allow that. Google's **free**
   Gemini tier may use what you send to improve its products; use a paid tier
   for private code.
+- **Committed secrets are held back from the provider** (from `v1.4.1`):
+  - every file the **secret scan** flagged is left out of what the AI sees,
+    whole, and the comment says *N withheld because the secret scan flagged
+    them*;
+  - well-known key formats are **masked** everywhere before sending, even
+    ones the scan missed: private keys, AWS keys, GitHub, Slack, Stripe,
+    OpenAI and Anthropic tokens, Google API keys, JWTs, passwords in URLs, and
+    quoted values assigned to names like `password`, `secret`, `token` or
+    `api_key`. The comment says how many values were masked;
+  - if the secret scan is **on but didn't finish** (or its report can't be
+    read), the AI is **not called** and the comment says why.
+- **Keep the secret scan on with the AI review.** With
+  `enable_secret_scan: false`, only the masking above protects you, and it
+  only knows common formats: a password in an unusual shape would be sent.
+- **A secret that was reviewed before `v1.4.1`** went to your provider. If it
+  was real, rotate it.
 - **It costs money** per push on every reviewed PR. Limiting it to PRs into
   `main` (Scenario 6) keeps the cost down.
 - **AI can be wrong.** Treat it as a second pair of eyes, never as the
@@ -706,11 +723,23 @@ coverage, since none of them can change. Turn it on with
 templates turn it on for PRs.
 
 - **It only skips when every changed file is on the skip list**
-  (`skip_unchanged_paths`). By default that list is Markdown and reStructuredText (`*.md`, `*.mdx`,
-  `*.rst`), `docs/**`, `LICENSE*`, `CODEOWNERS`, issue templates and images
-  (`png`, `jpg`, `gif`, `webp`).
+  (`skip_unchanged_paths`). The default list is narrow on purpose:
+  - Markdown, MDX and reStructuredText files, `LICENSE*` and `CODEOWNERS`
+    **at the repo root only** (`README.md` yes, `src/locales/en.md` no);
+  - Markdown, MDX, reStructuredText and image files (`png`, `jpg`, `jpeg`,
+    `gif`, `webp`) **inside `docs/`** (`docs/examples/app.ts`,
+    `docs/conf.py` and `docs/package-lock.json` are not on it);
+  - issue and PR templates, and `.github/CODEOWNERS`.
 - **If even one file isn't on the list, every check runs.** The same goes for
-  a dependency file, a workflow or a `.txt` file.
+  a dependency file, a workflow, a `.txt` file, or an image outside `docs/`.
+- **Test folders always run every check**, even with your own list. A file
+  under a folder named `test`, `tests`, `__tests__`, `spec`, `specs`,
+  `fixtures`, `__fixtures__`, `__snapshots__`, `__mocks__` or `testdata` never
+  skips: a fixture or snapshot that is "just a `.md` or `.png`" still changes
+  what the tests compare against.
+- **Do your tests read files under `docs/`** (doctests over Markdown, a docs
+  build test)? Then set your own `skip_unchanged_paths` without `docs/`, or
+  leave `enable_skip_unchanged` off.
 - **The secret scan and dependency scan always run.** A key pasted into a
   `.md` file is still a leak.
 - **CI Result passes.** The skipped checks show ⏭️ *not needed*, so a
@@ -727,8 +756,10 @@ templates turn it on for PRs.
 ```yaml
     with:
       enable_skip_unchanged: true
-      # Optional: your own list (replaces the default; paths from the repo root)
-      # skip_unchanged_paths: '*.md,docs/**,website/**'
+      # Optional: your own list (replaces the default; paths from the repo
+      # root). A leading / matches at the root only; a pattern without any /
+      # matches in every folder, so prefer '/*.md' over '*.md'.
+      # skip_unchanged_paths: '/*.md,docs/**/*.md,website/**/*.md'
 ```
 
 This is not the trigger's `paths-ignore`. That setting starts no run at all, so a
@@ -759,7 +790,7 @@ Everything goes under `with:` in your `ci.yml`.
 | `python_version` | `3.12` | Python version (Python projects only) |
 | `enable_cache` | `true` | Reuse installed dependencies from earlier jobs and runs when nothing changed ([how](#dependency-caching)) |
 | `enable_skip_unchanged` | `false` | On a PR that changes only skip-listed files, skip lint, unit tests and coverage ([how](#skip-docs-only-prs)) |
-| `skip_unchanged_paths` | docs, Markdown, licence, images | Files that cannot affect lint, tests or coverage (comma-separated globs, repo-root relative) |
+| `skip_unchanged_paths` | root Markdown and licence, Markdown and images in `docs/`, templates | Files that cannot affect lint, tests or coverage (comma-separated globs, repo-root relative; leading `/` = root only). Test folders never skip |
 | `enable_summary_comment` | `false` | Also post the [CI Result](#ci-result-one-check-to-rule-them-all) table as a PR comment, updated on each push. Not posted when `enable_llm_review` is on (that comment already has the table) |
 | `runner_label` | `ubuntu-latest` | Machine type; must be Linux x64 |
 
@@ -773,7 +804,7 @@ Everything goes under `with:` in your `ci.yml`.
 | `llm_base_url` | the provider's own | Only for other OpenAI-compatible providers |
 | `llm_max_findings` | `20` | Most points in the comment |
 | `llm_max_diff_kb` | `200` | Largest code change sent; bigger ones are cut (the comment says so) |
-| `llm_exclude_paths` | lockfiles, build output, generated code (`*.g.dart`, `*_pb2.py`, `*.snap`, `**/__generated__/**`, …) | Files never sent to the AI (comma-separated). A PR that changes **only** these gets no AI call: the comment says *nothing to review* |
+| `llm_exclude_paths` | lockfiles, build output, generated code (`*.g.dart`, `*_pb2.py`, `*.snap`, `**/__generated__/**`, …) | Files never sent to the AI (comma-separated; a pattern without `/` matches in every folder, a leading `/` at the root only). A PR that changes **only** these gets no AI call: the comment says *nothing to review*. Files the secret scan flags are always kept out too |
 | `llm_timeout_seconds` | `120` | How long to wait for the AI |
 | `llm_max_output_tokens` | `4096` | Reply length limit (used by Anthropic only) |
 
@@ -803,7 +834,7 @@ coverage files are auto-detected; Node.js 20; Python dev extra `dev`.
 | Dependency scan misses a known issue | Version ranges in `requirements.txt` | Pin exact versions (`pip freeze`) or use a lockfile |
 | Something works with `enable_cache: false` but not with caching on | A stale or unusual cached install | Set `enable_cache: false` and tell the maintainers; bumping a dependency file also forces a fresh install |
 | Lint, Unit Test and Coverage show *Skipped* on a PR | `enable_skip_unchanged` is on and only skip-listed files changed | Expected. CI Result shows ⏭️ *not needed* and passes. The Validate inputs job's summary lists the files |
-| A docs PR still runs every check | A changed file isn't on `skip_unchanged_paths`, or `enable_skip_unchanged` is off | The Validate inputs summary names the file that caused the full run |
+| A docs PR still runs every check | A changed file isn't on `skip_unchanged_paths`, is in a test folder, or `enable_skip_unchanged` is off | The Validate inputs summary names the file that caused the full run |
 | CI Result is ❌ but every check looks green | A turned-on check was **skipped** (e.g. coverage after failing tests) or **cancelled** | Read the CI Result table; it names the check and why |
 | AI comment says *"Nothing for the AI to review"* | Every changed file is a lockfile or generated file (`llm_exclude_paths`) | Expected: no AI call was made, so nothing was spent |
 | *"Failed to save: Unable to reserve cache"* warning | Two jobs of the same run tried to save the same cache at once | Normal, nothing to do; one of them saved it |
@@ -978,6 +1009,9 @@ jobs:
 - Settings and PR data reach scripts only through environment variables,
   never pasted into commands. `pull_request_target` is never used.
 - Secret-scan results always hide the matched value.
+- The AI never receives a file the secret scan flagged, and well-known key
+  formats are masked in everything it receives; with the scan on but no
+  report, no AI call is made ([details](#before-using-it-on-real-projects)).
 - `AI_TOKEN` is sent only in a request header, only to an `https://` address,
   and is removed from every error message. PR content is treated as untrusted:
   the AI is told to ignore instructions inside it, its reply must match a
@@ -989,7 +1023,8 @@ jobs:
 | Use | When |
 |---|---|
 | `@v1` | **Recommended.** Always the latest `v1.x.y`; you get fixes automatically. |
-| `@v1.4.0` | You want nothing to change until you update it yourself (latest release). |
+| `@v1.4.0` | You want nothing to change until you update it yourself (latest release). Its docs-only skip list is too broad and its AI review sends committed secrets: prefer `@v1.4.1` once released. |
+| `@v1.4.1-rc.1` | Test version of `v1.4.1`: narrower skip list, test folders never skip, secrets kept from the AI. |
 | `@v1.3.0` | Previous release; no skipping on docs-only PRs. |
 | `@v1.0.0` | Previous release; no CI Result, caching or the AI review's scan rows. |
 | `@main` | Don't — it can change at any time. |
@@ -1045,6 +1080,7 @@ repo, with both a passing and a deliberately failing PR for every check.
 | 2+ | Advisory AI review | Released in `v1.0.0` |
 | — | Caching, starter templates, cancel old runs, CI Result, AI review skips lockfile-only PRs | Released in `v1.3.0` |
 | — | Skip lint, tests and coverage on docs-only PRs | Released in `v1.4.0` |
+| — | Fixes: narrower docs-only skip list, secrets kept from the AI | Testing as `v1.4.1-rc.1` |
 | 3 | Flutter | Not started |
 | 4 | Unity | Not started |
 | later | SAST, IaC scan, SBOM | Not started; rules already in [CHECK-POLICY.md](docs/CHECK-POLICY.md) |
