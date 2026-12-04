@@ -58,6 +58,16 @@ passed. The starter templates turn this on. Now:
 test-folder files now always run every check. If a key was reviewed by the AI
 before this release and was real, rotate it.
 
+**Validated (`rc.1`, 2026-12-04)**:
+- **Runner PR #12:** self-check green, including `actionlint`.
+- **python-private, PRs into `release/v1.4.1-test`:**
+  - **#24** (fixture-only: `tests/fixtures/expected.md` plus `src/ci_fixture/README.md`): lint, unit tests and coverage **ran**. All 10 checks are green.
+  - **#25** (readme-only: root `README.md`): lint, unit tests and coverage were skipped as ⏭️ *not needed*, and CI Result is green. The AI comment says *AI model: not called: only docs or other skip-listed files changed*.
+  - **The `v1.4.1-test/secret` PR** (secret: a fake AWS key in `config/aws.env`, and a password in `config/app.ini`):
+    - The secret scan ❌ flagged `config/aws.env`.
+    - The AI model line reads *reviewed 1 of 2 changed file(s), 1 withheld because the secret scan flagged them, 1 value(s) that look like credentials masked*.
+    - The model still raised both as **High** items (`config/aws.env:2` and `config/app.ini:3`), working from the scan finding and the `[REDACTED:credential]` marker. Neither value appears in the comment.
+
 ---
 
 ## v1.4.0 — 2026-12-03
