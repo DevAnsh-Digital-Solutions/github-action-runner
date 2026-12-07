@@ -10,7 +10,7 @@ tag `v1` points at the latest `v1.x.y` (see
 
 The next release will be `v1.5.0`. It is additive and **off by default**: four
 new inputs, no new permissions, and nothing changes for `@v1` repos until they
-opt in. Not released and not yet validated on a consumer repo (see
+opt in. Not released; validated on python-private as `v1.5.0-rc.2` (see
 *Validation status* below).
 
 - **`enable_sast`** (default `false`) runs Semgrep CE on the source. It needs no
@@ -63,10 +63,23 @@ version table and roadmap.
   blocking-findings, advisory-only, `fail_on: WARNING`, missing-ruleset
   (exit 7), 0-files, unsupported-language and URL-ruleset cases. The parser was
   written against that real JSON and SARIF output.
-- **Not done:** a run on GitHub Actions on a real consumer repo, green path and
-  deliberately failing path; the SARIF upload step; the CI Result and AI review
-  rows with real artifacts; `actionlint` and `shellcheck` (they run in the
-  runner repo's self-check on the PR).
+- Done: `actionlint` (workflows, templates, consumer `ci.yml`) and `shellcheck`
+  (all 49 composite-action steps and the helper scripts) clean locally.
+- Done, on GitHub Actions with `v1.5.0-rc.2`, python-private (the PR-comment
+  evidence is from screenshots):
+  - **#27 `v1.5.0-test/sast-green`** (md5, WARNING only): all 11 checks passed.
+    The AI review's security section listed the md5 finding (Medium) at
+    `src/ci_fixture/hashing.py:6`.
+  - **#28 `v1.5.0-test/sast-fail`** (`subprocess` with `shell=True`, ERROR):
+    `CI / Checks / SAST` failed and so did `CI / Checks / CI Result`; the
+    other checks passed. The AI review table showed *SAST ❌ 1 finding(s): 1
+    error*, and its security section listed the finding (High) at
+    `src/ci_fixture/shell.py:6`.
+- **Not confirmed yet:** whether the SARIF upload step succeeded or was
+  skipped for lack of a Code Security license; the job summary table and the
+  inline annotations on the failing PR; the `sast-sarif` and `sast-results`
+  artifacts; a run on a TypeScript consumer; the runner repo's own self-check on
+  the PR.
 
 ---
 
