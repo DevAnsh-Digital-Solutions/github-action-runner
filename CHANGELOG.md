@@ -6,12 +6,13 @@ tag `v1` points at the latest `v1.x.y` (see
 
 ---
 
-## Unreleased — SAST (Semgrep Community Edition)
+## v1.5.0 — 2026-12-07 — SAST (Semgrep Community Edition)
 
-The next release will be `v1.5.0`. It is additive and **off by default**: four
-new inputs, no new permissions, and nothing changes for `@v1` repos until they
-opt in. Not released; validated on python-private as `v1.5.0-rc.2` (see
-*Validation status* below).
+Released from `v1.5.0-rc.2` with no code changes; only the internal refs moved
+to `@v1.5.0`. `v1` now points here. It is additive and **off by default**: four
+new inputs, no new permissions, and the only change for an `@v1` repo that does
+not opt in is the new *turned off* row below. Validated on python-private as
+`v1.5.0-rc.2` (see *Validation status* below).
 
 - **`enable_sast`** (default `false`) runs Semgrep CE on the source. It needs no
   installed dependencies, so the job has no Setup step. Languages: `js`
@@ -50,10 +51,9 @@ opt in. Not released; validated on python-private as `v1.5.0-rc.2` (see
 - **Every consumer sees one new row.** Existing `@v1` repos get a *SAST ➖
   turned off* row in the CI Result and AI review tables.
 
-**At release:** set the internal `uses:` refs in `central-ci.yml` to the new
-tag (the new `sast` action does not exist at `v1.4.1`), add `enable_sast` to
-the starter templates once `v1` knows the input, and update the README's
-version table and roadmap.
+**Starter templates** now turn SAST on for PRs into `main` / `release/*` and in
+the nightly job. A repo that already copied a template is not changed; add the
+two `enable_sast` lines to get it.
 
 **Validation status**
 - Done: unit tests (`tests/test_parse-semgrep-results.mjs`, plus SAST cases in

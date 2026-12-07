@@ -274,7 +274,7 @@ jobs:
       - name: Changed files
         id: changes
         if: inputs.enable_skip_unchanged && github.event_name == 'pull_request'
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/changes@v1.5.0-rc.2
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/changes@v1.5.0
         with:
           skip_paths: ${{ inputs.skip_unchanged_paths }}
 
@@ -291,14 +291,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.5.0-rc.2
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.5.0
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
           python_version: ${{ inputs.python_version }}
           cache: ${{ inputs.enable_cache }}
       - name: Lint
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/lint@v1.5.0-rc.2
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/lint@v1.5.0
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
@@ -314,14 +314,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.5.0-rc.2
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.5.0
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
           python_version: ${{ inputs.python_version }}
           cache: ${{ inputs.enable_cache }}
       - name: Unit test
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/unit-test@v1.5.0-rc.2
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/unit-test@v1.5.0
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
@@ -337,14 +337,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.5.0-rc.2
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.5.0
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
           python_version: ${{ inputs.python_version }}
           cache: ${{ inputs.enable_cache }}
       - name: Coverage
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/coverage@v1.5.0-rc.2
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/coverage@v1.5.0
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
@@ -363,14 +363,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.5.0-rc.2
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.5.0
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
           python_version: ${{ inputs.python_version }}
           cache: ${{ inputs.enable_cache }}
       - name: Dependency scan
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/dependency-scan@v1.5.0-rc.2
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/dependency-scan@v1.5.0
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
@@ -392,7 +392,7 @@ jobs:
           # and for the pull_request mode to be able to diff base..head.
           fetch-depth: 0
       - name: Secret scan
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/secret-scan@v1.5.0-rc.2
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/secret-scan@v1.5.0
         with:
           working_dir: ${{ inputs.working_dir }}
 
@@ -410,7 +410,7 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: SAST
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/sast@v1.5.0-rc.2
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/sast@v1.5.0
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
@@ -437,7 +437,7 @@ jobs:
     steps:
       - name: Preflight
         id: preflight
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/llm-review@v1.5.0-rc.2
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/llm-review@v1.5.0
         with:
           mode: preflight
           language: ${{ inputs.language }}
@@ -464,7 +464,7 @@ jobs:
           # Full history so the PR diff (base...head) can be computed.
           fetch-depth: 0
       - name: Review
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/llm-review@v1.5.0-rc.2
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/llm-review@v1.5.0
         with:
           mode: review
           language: ${{ inputs.language }}
@@ -511,7 +511,7 @@ jobs:
       pull-requests: write # only used with enable_summary_comment; never contents: write
     steps:
       - name: CI Result
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/ci-result@v1.5.0-rc.2
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/ci-result@v1.5.0
         with:
           validate_result: ${{ needs.validate-inputs.result }}
           lint_enabled: ${{ inputs.enable_lint }}
