@@ -10,7 +10,7 @@ Copy one of the variants below into your repo as `.github/workflows/ci.yml`.
 `@v1` always gives you the latest `v1.x.y`; pin `@v1.0.0` instead if you
 want nothing to change until you update it. Before you start, check
 [Will it work for my repo?](../../README.md#1-will-it-work-for-my-repo) —
-public repos can't use this CI. More scenarios (AI review, monorepos,
+public and private repos can both use this CI. More scenarios (AI review, monorepos,
 per-branch rules) are in the [README](../../README.md#3-pick-your-scenario-copy-paste).
 
 All three variants implement the Phase-1/2 rows of

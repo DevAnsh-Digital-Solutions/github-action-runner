@@ -44,8 +44,8 @@ Check this first. If any row says **No**, the CI will not run for you.
 | Your repo is… | Works? | Why / what to do |
 |---|---|---|
 | A **private** or **internal** repo in the DevAnsh-Digital-Solutions org | ✅ Yes | — |
-| A **public** repo | ❌ **No** | This runner repo is private, and GitHub never lets a public repo use workflows from a private one. You get *"workflow was not found"* and **no job runs**. Make your repo private, or ask an org admin to make this runner repo public. |
-| A repo **outside the org** (personal account, another org, a fork in your account) | ❌ **No** | Only repos inside this org are allowed. |
+| A **public** repo | ✅ Yes | This runner repo is public. Not yet tested on a public repo; read the notes for public repos below. |
+| A repo **outside the org** (personal account, another org, a fork in your account) | ✅ Yes | Any repo can call a public workflow. It runs on your Actions minutes with your own secrets. |
 | Written in **JavaScript / TypeScript** | ✅ Yes | `language: js` or `ts` |
 | Written in **Python** | ✅ Yes | `language: python` |
 | Written in **Flutter / Unity** | ❌ Not yet | Accepted as a value, but every check stops with "not yet implemented". |
@@ -57,14 +57,23 @@ Two smaller limits, only for the **AI review**:
 - It does **not** run on PRs opened **from forks** or by **Dependabot**: GitHub does not give those PRs your secrets.
 - It only runs on **pull requests**, not on plain pushes.
 
+For **public** repos:
+
+- PRs from forks get no secrets and a read-only token, so the AI review does
+  not run and the CI Result comment cannot be posted. The result is still in
+  the job summary.
+- Keep `runner_label` on a GitHub-hosted runner. On a self-hosted runner, code
+  from a stranger's fork PR would run on your machine.
+
 ---
 
 ## 2. First-time setup (5 steps)
 
-**Step 1 — Check access (one time, org admin).** In *this* runner repo:
-Settings → Actions → General → **Access** → choose
-*"Accessible from repositories in the DevAnsh-Digital-Solutions organization"*.
-This is already done for the org; you only need it again if someone changes it.
+**Step 1 — Check that Actions may use it.** Usually there is nothing to do,
+because this runner repo is public. Only if your repo or org limits which
+actions may run (Settings → Actions → General → **Actions permissions**), allow
+`DevAnsh-Digital-Solutions/github-action-runner` and the actions from
+`actions/` and `github/` that it uses.
 
 **Step 2 — Make sure your project has what the checks need.** For example, a
 committed lockfile and a test runner. The short list is in
@@ -883,7 +892,8 @@ coverage files are auto-detected; Node.js 20; Python dev extra `dev`.
 
 | You see | Why | Fix |
 |---|---|---|
-| *"workflow was not found"* and **no jobs run** | Your repo is **public**, outside the org, or the access setting is off | See [section 1](#1-will-it-work-for-my-repo) and Step 1 of [setup](#2-first-time-setup-5-steps) |
+| *"workflow was not found"* and **no jobs run** | A typo in the `uses:` path or tag | Copy the `uses:` line from a [scenario](#3-pick-your-scenario-copy-paste) |
+| *"… is not allowed to be used"* and **no jobs run** | Your repo or org limits which actions may run | See Step 1 of [setup](#2-first-time-setup-5-steps) |
 | `unsupported language '…'` | Typo in `language` | Use `js`, `ts` or `python` |
 | `language 'flutter' is not yet implemented` | Not built yet | Turn the check off or wait for that phase |
 | `enable_coverage requires enable_unit_test` | Coverage on, tests off | Turn tests on, or coverage off |

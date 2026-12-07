@@ -67,7 +67,7 @@ Rationale to preserve: deterministic tools block; non-deterministic (LLM) tools 
 - Tag releases `vX.Y.Z`. Maintain a moving major tag (`v1`) pointing at the latest compatible release.
 - Breaking change = new major tag. Keep the previous major working.
 - Internal `uses:` references from `central-ci.yml` to this repo's actions are pinned to the release's own tag (`uses:` can't take an expression, and a local `./` path would resolve inside the consumer's checkout). Every release or pre-release bumps them to its own tag in the commit that gets tagged.
-- This repo is private, so only private/internal repos in the org can call it; public repos fail with "workflow was not found" before any job runs. Never validate a phase on a public consumer.
+- This repo is public, so any repo can call it, and everything committed here is world-readable: never commit secrets, client names or private code. No public consumer has been validated yet.
 
 ## Testing expectations
 
