@@ -5,9 +5,10 @@
 # org policy (docs/CHECK-POLICY.md in github-action-runner):
 #   - every PR:            lint, unit tests, coverage, dependency scan, secret scan
 #                          (a PR changing only docs/images skips lint, tests and coverage)
-#   - PRs into main:       the same, plus the advisory AI review
+#   - PRs into main:       the same, plus SAST (code scan) and the advisory AI review
+#   - PRs into release/*:  the same as every PR, plus SAST
 #   - push to main:        secret scan again (catches a secret pushed without a PR)
-#   - every night:         dependency scan (catches newly published advisories)
+#   - every night:         dependency scan (catches newly published advisories) and SAST
 #
 # Branch protection: require just one status check, "PR / CI Result".
 # On a PR the checks show as "CI / PR / Lint", "CI / PR / CI Result" ...:
@@ -49,6 +50,8 @@ jobs:
       working_dir: .                   # CHANGE ME if package.json is in a subfolder
       coverage_threshold: 80           # CHANGE ME to your team's minimum
       enable_skip_unchanged: true      # docs-only PRs skip lint, tests and coverage (scans still run)
+      # SAST (Semgrep): fails only on ERROR-level findings.
+      enable_sast: ${{ github.base_ref == 'main' || startsWith(github.base_ref, 'release/') }}
       # AI review: comments only, never blocks. Delete these 3 lines (and
       # the secrets block) if you don't use it.
       enable_llm_review: ${{ github.base_ref == 'main' }}
@@ -82,3 +85,4 @@ jobs:
       enable_coverage: false
       enable_dependency_scan: true
       enable_secret_scan: false
+      enable_sast: true                # Semgrep rules change over time
