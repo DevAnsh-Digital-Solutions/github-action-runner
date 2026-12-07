@@ -16,8 +16,7 @@
 # It fails whenever any check above fails, so turning checks on or off later
 # needs no change to your branch rules.
 #
-# Your repo must be private or internal and in the same org; public repos
-# can't call this workflow.
+# Public and private repos can both call this workflow.
 name: CI
 
 on:
