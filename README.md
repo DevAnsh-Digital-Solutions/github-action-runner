@@ -44,7 +44,7 @@ Check this first. If any row says **No**, the CI will not run for you.
 | Your repo is… | Works? | Why / what to do |
 |---|---|---|
 | A **private** or **internal** repo in the DevAnsh-Digital-Solutions org | ✅ Yes | — |
-| A **public** repo | ✅ Yes | This runner repo is public. Not yet tested on a public repo; read the notes for public repos below. |
+| A **public** repo | ✅ Yes | This runner repo is public. Read the notes for public repos below. |
 | A repo **outside the org** (personal account, another org, a fork in your account) | ✅ Yes | Any repo can call a public workflow. It runs on your Actions minutes with your own secrets. |
 | Written in **JavaScript / TypeScript** | ✅ Yes | `language: js` or `ts` |
 | Written in **Python** | ✅ Yes | `language: python` |

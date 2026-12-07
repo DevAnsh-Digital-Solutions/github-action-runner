@@ -86,8 +86,14 @@ two `enable_sast` lines to get it.
   without the license.
 - Done: the runner repo's own self-check on PR #14 (`actionlint`, `shellcheck`,
   unit tests) is green.
-- **Not done:** a run on a TypeScript consumer, and a run on a repo that has
-  Code Security enabled (to see the SARIF alerts appear).
+- Done, after the release, once the runner repo was made public: python-public
+  PR #3 on `@v1` (passing path). The jobs started (before, they ended with
+  "workflow was not found"), 10 checks succeeded and 4 were skipped as
+  expected, and GitHub posted its code-scanning set-up notice on the PR, so the
+  SARIF upload is accepted on a public repo.
+- **Not done:** a run on a TypeScript consumer; SARIF alerts seen under
+  Security → Code scanning (the public run had clean code); a failing path and
+  a fork PR on a public repo.
 
 ---
 
