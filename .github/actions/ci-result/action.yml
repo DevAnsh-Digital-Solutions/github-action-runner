@@ -3,7 +3,7 @@
 # What: The "CI Result" job's action. Runs last, after every check job, and
 #       produces ONE result for the whole run:
 #         - one table in the job summary with every check's outcome and its
-#           key numbers (findings, test counts, coverage %, vulnerabilities),
+#           key numbers (findings, test counts, coverage %, vulnerabilities, SAST findings),
 #           read from the files the checks uploaded;
 #         - optionally the same table as a PR comment, created once and
 #           updated on each push (input post_comment, default off);
@@ -60,6 +60,14 @@ inputs:
   secret_scan_result:
     description: "Result of the secret-scan job."
     required: true
+  sast_enabled:
+    description: "'true' when the SAST check is turned on."
+    required: false
+    default: 'false'
+  sast_result:
+    description: "Result of the SAST job."
+    required: false
+    default: 'skipped'
   coverage_threshold:
     description: "The coverage threshold the coverage job enforced (shown in the table)."
     required: false
@@ -138,6 +146,16 @@ runs:
         name: secret-scan-sarif
         path: ${{ runner.temp }}/ci-result/secrets
 
+    - name: Download SAST results
+      # Rule, severity, file and line only (no message, no code): the SAST
+      # action writes that file for exactly this purpose.
+      if: inputs.sast_result != 'skipped'
+      continue-on-error: true
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        name: sast-results
+        path: ${{ runner.temp }}/ci-result/sast
+
     - name: Build the result table
       id: render
       shell: bash
@@ -160,6 +178,9 @@ runs:
         SECRET_SCAN_ENABLED: ${{ inputs.secret_scan_enabled }}
         SECRET_SCAN_RESULT: ${{ inputs.secret_scan_result }}
         SECRET_SCAN_DIR: ${{ runner.temp }}/ci-result/secrets
+        SAST_ENABLED: ${{ inputs.sast_enabled }}
+        SAST_RESULT: ${{ inputs.sast_result }}
+        SAST_DIR: ${{ runner.temp }}/ci-result/sast
         HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         SKIPPED_UNCHANGED: ${{ inputs.skipped_unchanged }}
       run: |

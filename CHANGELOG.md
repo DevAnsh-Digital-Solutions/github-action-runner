@@ -6,6 +6,70 @@ tag `v1` points at the latest `v1.x.y` (see
 
 ---
 
+## Unreleased — SAST (Semgrep Community Edition)
+
+The next release will be `v1.5.0`. It is additive and **off by default**: four
+new inputs, no new permissions, and nothing changes for `@v1` repos until they
+opt in. Not released and not yet validated on a consumer repo (see
+*Validation status* below).
+
+- **`enable_sast`** (default `false`) runs Semgrep CE on the source. It needs no
+  installed dependencies, so the job has no Setup step. Languages: `js`
+  (`p/javascript`, `p/nodejs`), `ts` (`p/typescript`, `p/nodejs`) and `python`
+  (`p/python`); `flutter` and `unity` hard-fail as not yet implemented.
+- **Blocking level.** `docs/CHECK-POLICY.md` says SAST blocks on CRITICAL.
+  Semgrep rates findings ERROR, WARNING or INFO, so CRITICAL is its top level,
+  ERROR. **`sast_fail_on`** (default `ERROR`) sets the lowest level that fails
+  the check; WARNING and INFO are shown and never block unless it is lowered.
+- **`sast_rulesets`** replaces the per-language defaults (registry ids or rule
+  files/folders in the repo; URLs and `auto` are refused). **`sast_exclude_paths`**
+  adds exclusions to Semgrep's own defaults.
+- **Where the branch scope lives.** The central workflow stays branch-agnostic:
+  PRs into `main` / `release/*` and the nightly run are an expression and a
+  `schedule:` job in the consumer's `ci.yml` (README Scenario 9).
+- **Output.** A findings table (severity, rule with link, CWE, location,
+  message) in the job summary and in the log of the failing step, up to 15
+  annotations, SARIF to code scanning and the `sast-sarif` artifact, and a
+  `sast-results` artifact (severity, rule, file, line only) read by CI Result
+  and the AI review. Semgrep's embedded source lines are removed from the
+  stored SARIF, because a flagged line could hold a credential.
+- **CI Result** gets a SAST row and counts SAST among the blocking checks when
+  it is on. SAST is never "not needed" on a docs-only PR. The AI review's table
+  gets the same row, its security section covers SAST findings (rule, severity,
+  file and line, never Semgrep's message), and the section is now titled
+  *Security (dependencies, secrets and code scan)*.
+- **Install.** Semgrep comes from `.github/actions/sast/requirements.lock`: one
+  exact version with a SHA-256 for it and every dependency
+  (`pip install --require-hashes --only-binary=:all:`). No account, token or
+  usage data goes to Semgrep (metrics and the version check are off). The rules
+  themselves are downloaded from semgrep.dev on every run.
+- **A scan that did not run is not a pass.** Semgrep exiting non-zero (exit 7
+  for a ruleset it cannot download, which still writes a report file), a
+  missing report, or **0 files scanned** fails the check and says it is an
+  infrastructure or configuration problem rather than a finding.
+- **Every consumer sees one new row.** Existing `@v1` repos get a *SAST ➖
+  turned off* row in the CI Result and AI review tables.
+
+**At release:** set the internal `uses:` refs in `central-ci.yml` to the new
+tag (the new `sast` action does not exist at `v1.4.1`), add `enable_sast` to
+the starter templates once `v1` knows the input, and update the README's
+version table and roadmap.
+
+**Validation status**
+- Done: unit tests (`tests/test_parse-semgrep-results.mjs`, plus SAST cases in
+  `test_ci-result.mjs` and `test_llm-review.mjs`); the action's `run:` steps
+  executed end to end on Linux (WSL) against a small fixture with the pinned
+  Semgrep 1.188.0, installed from the lock file with `--require-hashes`, for the
+  blocking-findings, advisory-only, `fail_on: WARNING`, missing-ruleset
+  (exit 7), 0-files, unsupported-language and URL-ruleset cases. The parser was
+  written against that real JSON and SARIF output.
+- **Not done:** a run on GitHub Actions on a real consumer repo, green path and
+  deliberately failing path; the SARIF upload step; the CI Result and AI review
+  rows with real artifacts; `actionlint` and `shellcheck` (they run in the
+  runner repo's self-check on the PR).
+
+---
+
 ## v1.4.1 — 2026-12-04
 
 Released from `v1.4.1-rc.1` with no code changes; only the internal refs

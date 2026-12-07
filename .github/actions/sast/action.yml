@@ -1,0 +1,363 @@
+# .github/actions/sast/action.yml
+#
+# What: Runs Semgrep Community Edition (static analysis of the project's own
+#       source for injection, unsafe deserialization, weak crypto, ...) and
+#       gates on the severity set by `fail_on`. Semgrep is installed from
+#       requirements.lock next to this file: an exact version with a SHA-256
+#       hash for it and every dependency, so a changed or tampered package
+#       fails the install (not the Semgrep Docker image or the paid platform;
+#       no Semgrep account or token is used, and metrics are off). Findings are
+#       shown as a table (Severity | Rule | Location | Message, most severe
+#       first) in the job summary and again in the log of the final "Enforce"
+#       step, with capped inline PR annotations. SARIF goes to GitHub code
+#       scanning and to a build artifact, with the matched source lines taken
+#       out of the artifact copy. A short rule/file/line summary is uploaded as
+#       the "sast-results" artifact for the CI Result job and the AI review.
+# Languages: js, ts, python. flutter/unity hard-fail as not yet implemented;
+#        any other `language` value hard-fails with the supported list.
+#        Default rulesets (override with `rulesets`): js p/javascript and
+#        p/nodejs; ts p/typescript and p/nodejs; python p/python.
+# Needs: network access to pypi.org (the install) and semgrep.dev (the rules
+#        are downloaded on every run). A checkout of the project. No secrets
+#        beyond the default GITHUB_TOKEN (used only for the SARIF upload). No
+#        language toolchain and no dependency install: Semgrep reads source.
+#        node (to render the findings; preinstalled on GitHub-hosted runners).
+#        Python 3.12 (installed here with actions/setup-python).
+# Severity: Semgrep rates a finding ERROR, WARNING or INFO. docs/CHECK-POLICY.md
+#        says SAST blocks on CRITICAL, which is Semgrep's top level, ERROR, so
+#        `fail_on` defaults to ERROR. WARNING and INFO findings are shown and
+#        never block unless `fail_on` is lowered.
+# Exits non-zero on: an unsupported/not-yet-implemented `language`, an invalid
+#        `fail_on` or `rulesets` value, the install failing (download, hash or
+#        version mismatch), Semgrep exiting non-zero (a ruleset that cannot be
+#        downloaded, a bad exclude pattern, a crash), Semgrep scanning zero
+#        files (wrong working_dir or language: a scan that looked at nothing
+#        must not pass), or findings at/above `fail_on`. The first four are
+#        infrastructure or configuration failures and say so, distinct from real
+#        findings.
+name: SAST (JS/TS/Python)
+description: Runs Semgrep Community Edition on the source and gates on the top severity.
+
+inputs:
+  language:
+    description: "Language to analyze. js, ts and python are implemented in this version."
+    required: true
+  working_dir:
+    description: "Directory to analyze, relative to repo root."
+    required: false
+    default: '.'
+  fail_on:
+    description: "Lowest Semgrep severity that fails the check: ERROR, WARNING or INFO. ERROR is Semgrep's top level and what docs/CHECK-POLICY.md calls CRITICAL."
+    required: false
+    default: 'ERROR'
+  rulesets:
+    description: "Comma or whitespace separated Semgrep rulesets (registry ids such as p/python, or rule files/folders in working_dir). Empty uses the language's defaults."
+    required: false
+    default: ''
+  exclude_paths:
+    description: "Comma or newline separated globs of paths Semgrep should not scan, on top of its own defaults (it already skips node_modules, test folders, minified files and anything in .gitignore or .semgrepignore). Empty adds none."
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Validate inputs
+      id: config
+      shell: bash
+      env:
+        LANGUAGE: ${{ inputs.language }}
+        FAIL_ON: ${{ inputs.fail_on }}
+        RULESETS: ${{ inputs.rulesets }}
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
+        source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
+        # Default rulesets per language; an explicit `rulesets` input wins.
+        case "${LANGUAGE}" in
+          js)
+            default_rulesets="p/javascript p/nodejs" # Semgrep CE registry rulesets
+            ;;
+          ts)
+            default_rulesets="p/typescript p/nodejs" # Semgrep CE registry rulesets
+            ;;
+          python)
+            default_rulesets="p/python" # Semgrep CE registry ruleset
+            ;;
+          flutter|unity)
+            die "language '${LANGUAGE}' is not yet implemented in this version"
+            ;;
+          *)
+            die "unsupported language '${LANGUAGE}'. Supported values: js ts python flutter unity"
+            ;;
+        esac
+
+        level="$(printf '%s' "${FAIL_ON}" | tr '[:lower:]' '[:upper:]')"
+        case "${level}" in
+          ERROR|WARNING|INFO) ;;
+          *) die "invalid fail_on '${FAIL_ON}'. Expected one of: ERROR, WARNING, INFO." ;;
+        esac
+
+        # Commas, spaces and newlines all separate rulesets.
+        wanted="$(printf '%s' "${RULESETS}" | tr -s ',[:space:]' ' ')"
+        wanted="${wanted# }"
+        wanted="${wanted% }"
+        if [ -z "${wanted}" ]; then
+          wanted="${default_rulesets}"
+        fi
+        read -r -a ruleset_list <<< "${wanted}"
+        for ruleset in "${ruleset_list[@]}"; do
+          # No option-looking values (they would be read as semgrep flags), and
+          # no URLs: rules fetched from an address the workflow does not name
+          # would run unreviewed. `auto` is refused because it needs metrics on.
+          case "${ruleset}" in
+            auto) die "ruleset 'auto' is not supported: it needs Semgrep metrics, which this check keeps off. Name rulesets, e.g. p/python." ;;
+            http://*|https://*) die "ruleset '${ruleset}' is a URL. Use a registry id (p/python) or a rule file/folder in the repo." ;;
+          esac
+          if ! [[ "${ruleset}" =~ ^[A-Za-z0-9_./][A-Za-z0-9_./:@-]*$ ]]; then
+            die "invalid ruleset '${ruleset}'. Use a registry id such as p/python, or a relative path to a rule file or folder."
+          fi
+        done
+        echo "fail_on=${level}" >> "$GITHUB_OUTPUT"
+        echo "rulesets=${wanted}" >> "$GITHUB_OUTPUT"
+
+    - name: Set up Python
+      # Semgrep is a Python package, and requirements.lock was resolved for
+      # 3.12, so the version is fixed here rather than taken from the runner.
+      uses: actions/setup-python@5fda3b95a4ea91299a34e894583c3862153e4b97 # v7.0.0
+      with:
+        python-version: '3.12'
+
+    - name: Install Semgrep
+      id: install
+      shell: bash
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
+        source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
+        require_cmd python "actions/setup-python above should have installed it"
+        lock="${GITHUB_ACTION_PATH}/requirements.lock"
+        require_file "${lock}"
+        # The version is read from the lock file, so there is one place to bump.
+        version="$(sed -n 's/^semgrep==\([0-9][0-9.]*\).*/\1/p' "${lock}" | head -n 1)"
+        if [ -z "${version}" ]; then
+          die "could not read the semgrep version from ${lock}."
+        fi
+        venv="${RUNNER_TEMP}/semgrep-venv"
+        python -m venv "${venv}" \
+          || die "could not create a Python virtualenv at ${venv}."
+        # --require-hashes: every package, Semgrep's dependencies included,
+        # must match a SHA-256 in the lock file or pip refuses to install.
+        # --only-binary: never build from source (that would run setup code).
+        "${venv}/bin/python" -m pip install --quiet --disable-pip-version-check --no-cache-dir \
+          --only-binary=:all: --require-hashes -r "${lock}" \
+          || die "installing Semgrep ${version} from requirements.lock failed (download or hash check). If it is a hash mismatch, do not bypass it: a package changed after it was locked. Otherwise check network access to pypi.org."
+        installed="$(SEMGREP_ENABLE_VERSION_CHECK=0 SEMGREP_SEND_METRICS=off "${venv}/bin/semgrep" --version | head -n 1)"
+        if [ "${installed}" != "${version}" ]; then
+          die "installed Semgrep reports version '${installed}', expected '${version}' from requirements.lock."
+        fi
+        echo "bin_path=${venv}/bin/semgrep" >> "$GITHUB_OUTPUT"
+
+    - name: Run Semgrep
+      id: run
+      # GitHub's default `shell: bash` invokes `bash -eo pipefail {0}` — -e
+      # is already active before our own `set` line runs and would abort this
+      # step before the exit code can be captured. Override the invocation to
+      # drop -e.
+      shell: bash --noprofile --norc -o pipefail {0}
+      continue-on-error: true
+      working-directory: ${{ inputs.working_dir }}
+      env:
+        BIN_PATH: ${{ steps.install.outputs.bin_path }}
+        RULESETS: ${{ steps.config.outputs.rulesets }}
+        EXCLUDE_PATHS: ${{ inputs.exclude_paths }}
+        OUT_DIR: ${{ runner.temp }}/sast
+        # No usage data to Semgrep, and no call to check for a newer version.
+        SEMGREP_SEND_METRICS: 'off'
+        SEMGREP_ENABLE_VERSION_CHECK: '0'
+      run: |
+        set -uo pipefail # no -e: classification is based on Semgrep's exit code, captured below
+        mkdir -p "${OUT_DIR}"
+        args=()
+        # The names were validated in the first step (no flags, no URLs), and
+        # they are passed as separate array items, never through a shell string.
+        read -r -a ruleset_list <<< "${RULESETS}"
+        for ruleset in "${ruleset_list[@]}"; do
+          args+=(--config "${ruleset}")
+        done
+        while IFS= read -r pattern; do
+          # trim, then skip blanks
+          pattern="${pattern#"${pattern%%[![:space:]]*}"}"
+          pattern="${pattern%"${pattern##*[![:space:]]}"}"
+          if [ -n "${pattern}" ]; then
+            args+=(--exclude "${pattern}")
+          fi
+        done < <(printf '%s\n' "${EXCLUDE_PATHS}" | tr ',' '\n')
+        # Output goes to RUNNER_TEMP so Semgrep never scans its own reports.
+        # Semgrep exits 0 on findings (no --error), and non-zero when it could
+        # not run (e.g. 7 for a ruleset it could not download) while still
+        # writing a report, so the exit code, not the report, tells the two apart.
+        "${BIN_PATH}" scan "${args[@]}" --metrics=off --disable-version-check \
+          --json-output="${OUT_DIR}/semgrep-results.json" \
+          --sarif-output="${OUT_DIR}/sast.sarif" . 2>&1 | tee "${OUT_DIR}/semgrep.log"
+        echo "exit_code=${PIPESTATUS[0]}" >> "$GITHUB_OUTPUT"
+
+    - name: Classify and summarize result
+      id: classify
+      shell: bash
+      continue-on-error: true
+      working-directory: ${{ inputs.working_dir }}
+      env:
+        EXIT_CODE: ${{ steps.run.outputs.exit_code }}
+        FAIL_ON: ${{ steps.config.outputs.fail_on }}
+        WORKING_DIR: ${{ inputs.working_dir }}
+        OUT_DIR: ${{ runner.temp }}/sast
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
+        source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
+        parser="${GITHUB_ACTION_PATH}/../../../scripts/parse-semgrep-results.mjs"
+        results="${OUT_DIR}/semgrep-results.json"
+
+        if [ -z "${EXIT_CODE}" ] || [ "${EXIT_CODE}" -ne 0 ]; then
+          echo "outcome=crash" >> "$GITHUB_OUTPUT"
+          hint=""
+          if grep -q 'Failed to download configuration' "${OUT_DIR}/semgrep.log" 2>/dev/null; then
+            hint=" A ruleset could not be downloaded: check the names in 'rulesets' and network access to semgrep.dev."
+          fi
+          die "semgrep exited with code '${EXIT_CODE:-unknown}', so there is no SAST result. This is a scanner, configuration or network problem, not a code finding.${hint} See the 'Run Semgrep' step's log above."
+        fi
+        if [ ! -s "${results}" ]; then
+          echo "outcome=crash" >> "$GITHUB_OUTPUT"
+          die "semgrep exited 0 but wrote no results file (${results}). Treating this as a scanner crash, not a clean scan."
+        fi
+        if ! node "${parser}" "${results}" "${FAIL_ON}" > "${OUT_DIR}/parse-result.json"; then
+          echo "outcome=crash" >> "$GITHUB_OUTPUT"
+          die "could not read semgrep's results as JSON — treating this as a scanner crash, not findings. See the 'Run Semgrep' step's log above."
+        fi
+
+        scanned="$(node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")); console.log(r.scannedFiles === null ? "unknown" : r.scannedFiles)' "${OUT_DIR}/parse-result.json")"
+        if [ "${scanned}" = "0" ]; then
+          echo "outcome=crash" >> "$GITHUB_OUTPUT"
+          die "semgrep scanned 0 files in '${WORKING_DIR}'. A scan that looked at nothing cannot pass: check working_dir, language and exclude_paths, and that .semgrepignore does not ignore everything."
+        fi
+
+        # shellcheck disable=SC2016 # single-quoted on purpose: this is JS for `node -e`, not a bash expansion
+        table="$(node -e '
+          const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+          const e = r.scanErrors;
+          const files = r.scannedFiles ?? "an unknown number of";
+          const note = e.total > 0 ? `\n\nSemgrep reported ${e.total} problem(s) while scanning (${e.warnings} warning, ${e.fatal} error): some code may not have been analyzed.` : "";
+          console.log(`| Severity | Count |\n|---|---|\n| Error (blocking by default) | ${r.counts.ERROR} |\n| Warning | ${r.counts.WARNING} |\n| Info | ${r.counts.INFO} |\n\nScanned ${files} file(s). Fails on: ${r.failOn} and above — ${r.atOrAbove} finding(s) at/above.${note}`);
+        ' "${OUT_DIR}/parse-result.json")"
+        summary "### SAST (Semgrep)"
+        summary "${table}"
+
+        total="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).total)' "${OUT_DIR}/parse-result.json")"
+        if [ "${total}" -gt 0 ]; then
+          # Per-finding detail, most severe first. Shown on a pass too:
+          # findings below the blocking level are still worth reading.
+          summary "#### Findings"
+          detail_table="$(node "${parser}" "${results}" "${FAIL_ON}" markdown)"
+          summary "${detail_table}"
+          # Inline annotations on the PR diff: they work without a Code
+          # Security license. Capped; the table has the rest.
+          node "${parser}" "${results}" "${FAIL_ON}" annotations
+        fi
+
+        # What the CI Result job and the AI review read: rule, severity, file
+        # and line only, because a finding's message can quote the code.
+        node "${parser}" "${results}" "${FAIL_ON}" compact > "${OUT_DIR}/sast-findings.json"
+        # The SARIF carries the matched source lines. Code scanning shows the
+        # code from the repo itself, so take them out before the SARIF is kept
+        # as a downloadable artifact (a flagged line could hold a credential).
+        # If that fails, drop the SARIF rather than upload it with the code.
+        if node "${parser}" strip-snippets "${OUT_DIR}/sast.sarif" "${OUT_DIR}/sast-clean.sarif"; then
+          mv "${OUT_DIR}/sast-clean.sarif" "${OUT_DIR}/sast.sarif"
+          echo "sarif=true" >> "$GITHUB_OUTPUT"
+        else
+          rm -f "${OUT_DIR}/sast.sarif" "${OUT_DIR}/sast-clean.sarif"
+          echo "sarif=false" >> "$GITHUB_OUTPUT"
+          echo "::warning::could not remove source lines from the SARIF, so it is not uploaded. The findings table above is unaffected."
+        fi
+
+        at_or_above="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).atOrAbove)' "${OUT_DIR}/parse-result.json")"
+        if [ "${at_or_above}" -eq 0 ]; then
+          echo "outcome=pass" >> "$GITHUB_OUTPUT"
+        else
+          echo "outcome=findings" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Upload SARIF
+      if: steps.classify.outputs.sarif == 'true'
+      # continue-on-error: this requires a GitHub Code Security license on a
+      # private repo ("Advanced Security must be enabled..."); we don't want
+      # a licensing gap to fail an otherwise-passing check. The findings table
+      # above and the artifact below are what's *not* license-gated.
+      continue-on-error: true
+      uses: github/codeql-action/upload-sarif@db488ddef3bf6cb639b32c2e9a7c0a7ea8271d28 # v4.37.8
+      with:
+        sarif_file: ${{ runner.temp }}/sast/sast.sarif
+        category: sast-semgrep
+
+    - name: Upload SARIF artifact
+      # Plain Actions build-artifact storage — a different feature from
+      # code-scanning ingestion above, free on every repo tier.
+      if: steps.classify.outputs.outcome != 'crash'
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: sast-sarif
+        path: ${{ runner.temp }}/sast/sast.sarif
+        if-no-files-found: warn
+        retention-days: 30
+
+    - name: Upload scan results artifact
+      # The rule/severity/file/line summary the CI Result job and the advisory
+      # AI review read (see .github/actions/ci-result and llm-review).
+      if: steps.classify.outputs.outcome != 'crash'
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: sast-results
+        path: ${{ runner.temp }}/sast/sast-findings.json
+        if-no-files-found: warn
+        retention-days: 7
+
+    - name: Enforce SAST result
+      if: steps.classify.outputs.outcome != 'pass'
+      shell: bash
+      working-directory: ${{ inputs.working_dir }}
+      env:
+        OUTCOME: ${{ steps.classify.outputs.outcome }}
+        LANGUAGE: ${{ inputs.language }}
+        FAIL_ON: ${{ steps.config.outputs.fail_on }}
+        OUT_DIR: ${{ runner.temp }}/sast
+      run: |
+        set -euo pipefail
+        if [ "${OUTCOME}" != "findings" ]; then
+          # crash (or classify never reported): there is no trustworthy
+          # findings table to print, so point at the scanner's own logs.
+          echo "::error::sast did not complete (outcome: '${OUTCOME:-unknown}'). This is a scanner, configuration or network problem, not a code finding — see the 'Run Semgrep' and 'Classify and summarize result' steps above."
+          exit 1
+        fi
+        case "${LANGUAGE}" in
+          js|ts)
+            # comment syntax of JS/TS
+            suppress="Fix the code, or if it is a false positive add '// nosemgrep: <rule id>' on that line and say why in the PR."
+            ;;
+          python)
+            # comment syntax of Python
+            suppress="Fix the code, or if it is a false positive add '# nosemgrep: <rule id>' on that line and say why in the PR."
+            ;;
+          *)
+            suppress="Fix the code, or mark a false positive with a 'nosemgrep: <rule id>' comment and say why in the PR."
+            ;;
+        esac
+        echo "::error::sast found findings at or above ${FAIL_ON}. ${suppress}"
+        echo
+        echo "Findings (most severe first):"
+        # Same findings as the job summary's table, in plain text, so they sit
+        # right under the failure message in this step's log. Never let a
+        # rendering problem hide the failure itself.
+        node "${GITHUB_ACTION_PATH}/../../../scripts/parse-semgrep-results.mjs" "${OUT_DIR}/semgrep-results.json" "${FAIL_ON}" text \
+          || echo "(could not render the findings table — see the uploaded SARIF artifact)"
+        exit 1

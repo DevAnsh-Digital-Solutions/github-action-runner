@@ -21,9 +21,20 @@ from the trigger configuration and job structure below, not from anything
 inside `central-ci.yml` — this repo's reusable workflow stays branch-agnostic
 by design, per [CLAUDE.md](../../CLAUDE.md)'s architecture rules.
 
-SAST, IaC scan and SBOM generation are not yet implemented
-(they land in later phases); they are omitted from every variant below. The
-optional advisory AI review is described in the last section.
+IaC scan and SBOM generation are not yet implemented (they land in later
+phases); they are omitted from every variant below. SAST is built but **off by
+default**: add `enable_sast` to any variant (see
+[README → SAST](../../README.md#sast-code-scan)), for example for PRs into
+`main` or `release/*`:
+
+```yaml
+      enable_sast: ${{ github.base_ref == 'main' || startsWith(github.base_ref, 'release/') }}
+```
+
+For `js` it runs Semgrep with `p/javascript` and `p/nodejs`, for `ts` with
+`p/typescript` and `p/nodejs`. It needs no installed dependencies and blocks
+only on ERROR-level findings. The optional advisory AI review is described in
+the last section.
 
 ## Variant 1: lint-only repo
 

@@ -2,7 +2,8 @@
 //
 // Shared by the AI review (scripts/llm-review.mjs) and the CI Result job
 // (scripts/ci-result.mjs): turns each check's real output files (lint SARIF,
-// test report, coverage report, osv-scanner JSON, secret-scan SARIF) into
+// test report, coverage report, osv-scanner JSON, secret-scan SARIF, SAST
+// findings summary) into
 // compact facts and one status per check, and posts/updates a marked PR
 // comment. Nothing here talks to an LLM. Unit-tested in
 // tests/test_llm-review.mjs and tests/test_ci-result.mjs.
@@ -166,7 +167,27 @@ export function summarizeSecrets(sarifText, { workspace = process.env.GITHUB_WOR
   return { total: all.length, files, findings: all.slice(0, maxItems).map((r) => ({ rule: r.ruleId, file: r.file, line: r.line })) };
 }
 
-export const CHECK_TITLES = { lint: 'Lint', tests: 'Unit tests', coverage: 'Coverage', dependencies: 'Dependency scan', secrets: 'Secret scan' };
+const SAST_TIERS = ['ERROR', 'WARNING', 'INFO'];
+
+// summarizeSast(text, {maxItems}) -> {total, counts, findings}
+// From sast-findings.json, the file the SAST action writes for this purpose:
+// severity, rule, file and line only. Semgrep's own message is not in it on
+// purpose (it can quote the matched code), so nothing here can leak code.
+export function summarizeSast(text, { maxItems = 25 } = {}) {
+  const j = JSON.parse(text);
+  if (!j || typeof j !== 'object' || typeof j.total !== 'number' || !j.counts || !Array.isArray(j.findings)) {
+    throw new Error('missing total/counts/findings — this does not look like a SAST findings summary');
+  }
+  return {
+    total: j.total,
+    counts: Object.fromEntries(SAST_TIERS.map((t) => [t, Number(j.counts[t] ?? 0)])),
+    findings: j.findings.slice(0, maxItems).map((f) => ({
+      severity: String(f.severity), rule: String(f.rule), file: f.file ?? null, line: Number.isInteger(f.line) ? f.line : null,
+    })),
+  };
+}
+
+export const CHECK_TITLES = { lint: 'Lint', tests: 'Unit tests', coverage: 'Coverage', dependencies: 'Dependency scan', secrets: 'Secret scan', sast: 'SAST' };
 
 // sanitize(text) -> text that is safe to post: HTML escaped, @mentions
 // defused, and markdown link/image targets dropped (so a manipulated model
@@ -231,6 +252,15 @@ export function checkStatuses(checks) {
       ? { state: 'pass', text: 'no secrets found' }
       : { state: 'fail', text: `${s.data.total} possible secret(s) found (values hidden)` };
   } else out.secrets = noData(s);
+
+  const a = checks.sast ?? notRun;
+  if (a.data) {
+    const parts = SAST_TIERS.filter((t) => a.data.counts[t] > 0).map((t) => `${a.data.counts[t]} ${t.toLowerCase()}`).join(', ');
+    out.sast = a.data.total === 0
+      ? { state: 'pass', text: 'no findings' }
+      // Findings below fail_on don't fail the job: show them as a warning.
+      : { state: job(a) === 'failure' ? 'fail' : 'warn', text: `${a.data.total} finding(s): ${parts}` };
+  } else out.sast = noData(a);
   return out;
 }
 
@@ -271,7 +301,7 @@ const TEST_FILES = ['jest-results.json', 'vitest-results.json', 'pytest-results.
 const COVERAGE_FILES = ['lcov.info', 'coverage-summary.json', 'coverage.xml'];
 
 // loadChecks({results, dirs, threshold, changedFiles}) ->
-//   {lint, tests, coverage, dependencies, secrets}, each {jobResult, data, error}
+//   {lint, tests, coverage, dependencies, secrets, sast}, each {jobResult, data, error}
 // results: each job's result (success | failure | cancelled | skipped).
 // dirs: where each check's downloaded artifact lives (a missing dir is fine:
 // the check then has no data, and its status says so).
@@ -282,6 +312,7 @@ export function loadChecks({ results, dirs, threshold, changedFiles = [] }) {
     coverage: loadCheck(results.coverage, firstExisting(dirs.coverage, COVERAGE_FILES), (t) => summarizeCoverage(t, threshold, { changedFiles })),
     dependencies: loadCheck(results.dependencies, firstExisting(dirs.dependencies, ['osv-results.json']), (t) => summarizeDependencies(t)),
     secrets: loadCheck(results.secrets, findSarif(dirs.secrets), (t) => summarizeSecrets(t)),
+    sast: loadCheck(results.sast, firstExisting(dirs.sast, ['sast-findings.json']), (t) => summarizeSast(t)),
   };
 }
 
@@ -289,7 +320,7 @@ export function loadChecks({ results, dirs, threshold, changedFiles = [] }) {
 // Blocking decision (CI Result)
 // ---------------------------------------------------------------------------
 
-export const CHECK_KEYS = ['lint', 'tests', 'coverage', 'dependencies', 'secrets'];
+export const CHECK_KEYS = ['lint', 'tests', 'coverage', 'dependencies', 'secrets', 'sast'];
 
 // The checks enable_skip_unchanged may skip on a PR that changes only
 // skip-listed files. The secret and dependency scans are never skipped.

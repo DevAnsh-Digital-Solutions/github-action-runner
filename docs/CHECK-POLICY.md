@@ -45,6 +45,21 @@ check still runs before code reaches a branch that matters. Only CRITICAL
 findings block — everything else is advisory so the check doesn't stall
 merges on findings that need human judgment to triage.
 
+How this is implemented (`enable_sast`, Semgrep Community Edition):
+
+- **CRITICAL means Semgrep's `ERROR`.** Semgrep rates findings ERROR, WARNING
+  or INFO and has no level above ERROR, so `sast_fail_on` defaults to `ERROR`.
+  WARNING and INFO findings are shown (table, annotations, ⚠️ in CI Result) and
+  never block unless a consumer lowers `sast_fail_on`.
+- **Trigger scope is the consumer's.** `enable_sast` defaults to `false`; the
+  PR-to-`main`/`release/*` scope and the nightly run are expressions and a
+  `schedule:` job in the consumer's `ci.yml` (architecture rule 4), shown in
+  README Scenario 9.
+- **A scan that did not run is not a pass.** A ruleset that cannot be
+  downloaded, Semgrep exiting non-zero, or 0 files scanned fails the check with
+  a message that says it is an infrastructure or configuration problem, not a
+  finding.
+
 **IaC scan** runs only on PRs that touch IaC paths, and blocks. Scoping to
 touched paths keeps the check cheap and relevant; it blocks because
 infrastructure misconfiguration (e.g. an open security group) is as
@@ -81,6 +96,7 @@ what it needs from the project:
 | Coverage | `pytest-cov` → Cobertura XML | `pytest-cov` installed; `[tool.coverage.run] source` set so tests themselves aren't counted | lines coverage < `coverage_threshold` (input, default 80); no report produced |
 | Secret scan | Gitleaks | nothing | any finding (unchanged from js/ts) |
 | Dependency scan | `osv-scanner` | exact-pinned `requirements.txt`, `poetry.lock` or `Pipfile.lock` | a finding at/above `severity_threshold` (default HIGH); no dependency file present |
+| SAST | Semgrep CE (`p/python`) | nothing: no installed dependencies | a finding at/above `sast_fail_on` (default ERROR); a ruleset that cannot be downloaded; 0 files scanned |
 
 Notes specific to the dependency scan:
 

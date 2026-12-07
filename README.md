@@ -12,6 +12,7 @@ the checks you want, and get:
 | **Coverage** | Measures how much code your tests run | it is below your threshold (default 80%) |
 | **Dependency scan** | Looks for known security holes in your packages | a HIGH or CRITICAL one is found |
 | **Secret scan** | Looks for passwords and keys committed by mistake | anything is found |
+| **SAST** (optional) | Reads your code for insecure patterns such as command injection and weak crypto (Semgrep) | an **ERROR**-level finding is found (lower levels are shown, never block) |
 | **AI review** (optional) | An AI model explains the results above and reviews the code in a PR comment | **never** — it only comments |
 
 All the check logic lives here, so every repo gets the same behaviour, and fixes
@@ -368,9 +369,10 @@ For rules that depend on both the event and the branch, see
 ### Scenario 9: org-recommended full setup
 
 This matches [docs/CHECK-POLICY.md](docs/CHECK-POLICY.md): all checks on
-every PR, AI review on PRs into `main`, secret scan again after merging to
-`main`, and a nightly dependency scan (to catch newly published
-vulnerabilities in code that was already merged).
+every PR, AI review and [SAST](#sast-code-scan) on PRs into `main` or
+`release/*`, secret scan again after merging to `main`, and a nightly
+dependency scan and SAST run (to catch newly published vulnerabilities and
+newly added rules in code that was already merged).
 
 ```yaml
 name: CI
@@ -396,6 +398,7 @@ jobs:
     with:
       language: ts
       coverage_threshold: 80
+      enable_sast: ${{ github.base_ref == 'main' || startsWith(github.base_ref, 'release/') }}
       enable_llm_review: ${{ github.base_ref == 'main' }}
       llm_provider: gemini
       llm_model: gemini-2.5-flash
@@ -425,12 +428,14 @@ jobs:
       enable_coverage: false
       enable_dependency_scan: true
       enable_secret_scan: false
+      enable_sast: true
 ```
 
 #### Why a nightly run?
 
-The `schedule:` trigger runs the **dependency scan** once a day, even when
-nobody pushes any code.
+The `schedule:` trigger runs the **dependency scan** (and **SAST**, if you
+turn it on, see [SAST](#sast-code-scan)) once a day, even when nobody pushes
+any code.
 
 - **The problem it solves:** security holes are found in popular packages
   every day. A package that was safe when you merged it last month can be
@@ -446,9 +451,10 @@ nobody pushes any code.
 - **Changing the time:** `cron: '0 3 * * *'` means 03:00 **UTC** every day.
   For example, `'30 1 * * 1-5'` is 01:30 UTC on weekdays only. Runs can start
   a few minutes late when GitHub is busy.
-- **Only the dependency scan runs at night.** Lint, tests and coverage can't
-  change unless code changes, so they don't need a nightly run, and the AI
-  review never runs on a schedule.
+- **Only the dependency scan and SAST run at night.** Lint, tests and coverage
+  can't change unless code changes, so they don't need a nightly run, and the
+  AI review never runs on a schedule. SAST runs nightly because Semgrep's
+  rules are updated, so code that was clean last week can get a finding.
 - **Good to know:** GitHub only runs schedules from the default branch, and
   pauses them in public repos after 60 days without activity.
 
@@ -488,8 +494,8 @@ More language-specific examples: [docs/consumers/typescript.md](docs/consumers/t
 | **Your `ci.yml` must always grant all four permissions** (`contents: read`, `security-events: write`, `actions: read`, `pull-requests: write`) — even if you only use one check. GitHub checks every job's permissions *before* anything runs, including jobs for checks you turned off. Each job still only gets what it needs. | **Nothing runs.** The run fails at once with *"Invalid workflow file … is requesting 'pull-requests: write', but is only allowed 'pull-requests: none'"* (or the same for `security-events`). |
 | **AI review needs** `AI_TOKEN` and `llm_model`. | The *AI Review (token check)* job fails with a message naming what's missing. Your other checks are not affected. |
 | **AI review only runs on pull requests.** | On a push it is skipped with a notice. |
-| **AI review reads every check that ran** (lint, tests, coverage, dependency scan, secret scan). | Checks you turned off show as "not run"; if all are off, it reviews only the code changes. |
-| **Every check except the AI review is on by default.** | Leaving a flag out means *on*. Write `false` to turn a check off. |
+| **AI review reads every check that ran** (lint, tests, coverage, dependency scan, secret scan, SAST). | Checks you turned off show as "not run"; if all are off, it reviews only the code changes. |
+| **Every check except the AI review and SAST is on by default.** | Leaving a flag out means *on*. Write `false` to turn a check off. The AI review and SAST are **off** until you write `true`. |
 | **One check alone is fine.** Turning on just one check runs just that check. | — |
 
 ---
@@ -548,6 +554,7 @@ flowchart LR
     cov["Coverage"] --> rev
     dep["Dependency Scan"] --> rev
     sec["Secret Scan"] --> rev
+    sast["SAST (if on)"] --> rev
     rev["AI Review<br/>results + code changes → AI → one PR comment"]
 ```
 
@@ -558,6 +565,8 @@ flowchart LR
 3. When they finish (**pass or fail**), **AI Review** sends their results and
    the code changes to the model and posts the comment. From the secret scan
    it only sends the rule name, file and line — **never the secret itself**.
+   From SAST it sends the rule name, severity, file and line, not Semgrep's
+   message.
 
 ### What the comment looks like
 
@@ -578,7 +587,7 @@ AI model: gpt-4o via openai-compatible reviewed 5 of 6 changed file(s), 1 exclud
 3. Coverage
    - [ ] 🔴 High · src/multiply.ts — no tests cover this file
          💡 Fix: add a test that calls multiply()
-4. Security (dependencies and secrets)
+4. Security (dependencies, secrets and code scan)
    - [ ] 🔴 High · requirements.txt — urllib3 1.26.4 has GHSA-q2q7-5pp4-w6pg
          💡 Fix: upgrade to 1.26.5 or later
 5. Code review
@@ -654,6 +663,9 @@ The CI uses **your** tools at **your** versions; it never installs extra ones.
 | coverage | `pytest-cov` installed, and `[tool.coverage.run] source = ["src"]` |
 | dependency scan | exact versions (`==`) for **every** package, e.g. from `pip freeze`, or a `poetry.lock` / `Pipfile.lock` |
 
+**SAST** (both languages) needs nothing from your project: no lockfile, no
+installed dependencies, no config. Semgrep reads the source files.
+
 A minimal Python `pyproject.toml` that works:
 
 ```toml
@@ -715,6 +727,53 @@ posts it once and edits it on every push. With the AI review on, this comment
 is not posted: the AI review comment already shows the same table, so a PR
 gets one comment, not two.
 
+### SAST (code scan)
+
+SAST ("static application security testing") reads your source for insecure
+patterns: `eval` on user input, `subprocess(..., shell=True)`, weak hashes,
+unsafe YAML loading, SQL built from strings, and so on. It runs
+[Semgrep](https://semgrep.dev/) Community Edition. It is **off by default**:
+write `enable_sast: true` to turn it on.
+
+```yaml
+    with:
+      language: python
+      enable_sast: ${{ github.base_ref == 'main' || startsWith(github.base_ref, 'release/') }}
+```
+
+- **When to run it.** The org [check policy](docs/CHECK-POLICY.md) runs SAST on
+  PRs into `main` / `release/*` and nightly, because it is slower than lint.
+  The central workflow does not know your branches, so the expression above
+  (and a `schedule:` job, see [Scenario 9](#scenario-9-org-recommended-full-setup))
+  lives in **your** `ci.yml`.
+- **What blocks.** Semgrep rates each finding **ERROR**, **WARNING** or
+  **INFO**. Only **ERROR** (what the policy calls CRITICAL) fails the check, so
+  a finding that needs a human to judge does not stall every merge. WARNING and
+  INFO findings still appear in the table, as notes on the changed lines, and
+  as ⚠️ in CI Result. To be stricter, set `sast_fail_on: WARNING` (or `INFO`).
+- **Where the findings are.** The job summary has a table (severity, rule with
+  a link, CWE, file and line, message, most severe first); the first 15 also
+  show on **Files changed**; the full report is the `sast-sarif` artifact and,
+  with GitHub Code Security, in **Security → Code scanning**.
+- **A false positive.** Fix the code, or add a comment on that line and say why
+  in the PR: `# nosemgrep: <rule id>` in Python, `// nosemgrep: <rule id>` in
+  JS/TS. To skip whole folders, use `sast_exclude_paths`. Semgrep already
+  skips `node_modules`, test folders, minified files and anything in
+  `.gitignore` or `.semgrepignore`.
+- **Which rules.** Defaults: `js` uses `p/javascript` and `p/nodejs`; `ts` uses
+  `p/typescript` and `p/nodejs`; `python` uses `p/python`. Change them with
+  `sast_rulesets` (registry ids such as `p/owasp-top-ten`, or a rule file or
+  folder in your repo). URLs and `auto` are refused.
+- **The rules come from the internet on every run** (semgrep.dev), so a rule
+  update can add a finding without any change in your code. That is why the
+  nightly run is useful, and why a rules-download failure ends the check with
+  a clear *"a ruleset could not be downloaded"* message instead of passing.
+- **A scan that looked at nothing fails.** If Semgrep scans 0 files (wrong
+  `working_dir`, everything excluded) the check stops with that message.
+- **Nothing is sent to Semgrep.** No account, token or usage data: metrics and
+  the version check are off. Semgrep itself is installed from a lock file with
+  a SHA-256 for every package.
+
 ### Skip docs-only PRs
 
 A PR that only changes a README or other docs can skip lint, unit tests and
@@ -740,8 +799,8 @@ templates turn it on for PRs.
 - **Do your tests read files under `docs/`** (doctests over Markdown, a docs
   build test)? Then set your own `skip_unchanged_paths` without `docs/`, or
   leave `enable_skip_unchanged` off.
-- **The secret scan and dependency scan always run.** A key pasted into a
-  `.md` file is still a leak.
+- **The secret scan, dependency scan and SAST always run.** A key pasted into
+  a `.md` file is still a leak.
 - **CI Result passes.** The skipped checks show ⏭️ *not needed*, so a
   required **CI Result** check never blocks a docs PR.
 - **No AI call.** With the AI review on, the comment says *AI model: not
@@ -786,6 +845,10 @@ Everything goes under `with:` in your `ci.yml`.
 | `enable_coverage` | `true` | Coverage gate on/off (needs unit tests) |
 | `enable_dependency_scan` | `true` | Dependency scan on/off |
 | `enable_secret_scan` | `true` | Secret scan on/off |
+| `enable_sast` | `false` | SAST (Semgrep) on/off. Off by default: turn it on for PRs into `main` / `release/*` and a nightly run ([how](#sast-code-scan)) |
+| `sast_fail_on` | `ERROR` | Lowest Semgrep severity that fails SAST: `ERROR`, `WARNING` or `INFO` |
+| `sast_rulesets` | per language (`p/javascript p/nodejs`, `p/typescript p/nodejs`, `p/python`) | Semgrep rulesets, comma or space separated: registry ids, or rule files/folders in your repo. No URLs |
+| `sast_exclude_paths` | none | Extra globs SAST should not scan (comma or newline separated) |
 | `coverage_threshold` | `80` | Minimum % of lines your tests must run |
 | `python_version` | `3.12` | Python version (Python projects only) |
 | `enable_cache` | `true` | Reuse installed dependencies from earlier jobs and runs when nothing changed ([how](#dependency-caching)) |
@@ -832,6 +895,10 @@ coverage files are auto-detected; Node.js 20; Python dev extra `dev`.
 | Coverage lower than expected | Tests themselves are being counted | Set `[tool.coverage.run] source = ["src"]` |
 | Lint says *crash*, not *findings* | Broken linter config | Read the *Run linter* step |
 | Dependency scan misses a known issue | Version ranges in `requirements.txt` | Pin exact versions (`pip freeze`) or use a lockfile |
+| SAST: `semgrep exited with code 7` / *a ruleset could not be downloaded* | A name in `sast_rulesets` doesn't exist, or semgrep.dev couldn't be reached | Check the ruleset names; re-run if it was a network blip |
+| SAST: `semgrep scanned 0 files` | Wrong `working_dir`, or `sast_exclude_paths` / `.semgrepignore` leaves nothing | Fix the folder or the exclusions |
+| SAST: *installing Semgrep … failed (download or hash check)* | pypi.org unreachable, or a package no longer matches the lock file | Re-run for a network error. For a hash mismatch, do **not** bypass it: tell the maintainers |
+| SAST finding on code that didn't change | Semgrep's rules are downloaded fresh each run and a new rule matched | Fix it, or add `nosemgrep` with a reason. Rules are not frozen: a run can see rules published since the last one |
 | Something works with `enable_cache: false` but not with caching on | A stale or unusual cached install | Set `enable_cache: false` and tell the maintainers; bumping a dependency file also forces a fresh install |
 | Lint, Unit Test and Coverage show *Skipped* on a PR | `enable_skip_unchanged` is on and only skip-listed files changed | Expected. CI Result shows ⏭️ *not needed* and passes. The Validate inputs job's summary lists the files |
 | A docs PR still runs every check | A changed file isn't on `skip_unchanged_paths`, is in a test folder, or `enable_skip_unchanged` is off | The Validate inputs summary names the file that caused the full run |
@@ -951,6 +1018,7 @@ jobs that start together in the very first run still each install once.
 | Coverage | lcov / Istanbul summary | `pytest-cov` | Gates on **lines**; branches are reported only |
 | Dependency scan | osv-scanner on the lockfile | osv-scanner on `requirements.txt` / `poetry.lock` / `Pipfile.lock` | Duplicate advisories are merged into one row; the failure message shows the fix command |
 | Secret scan | Gitleaks | Gitleaks | PRs: only the PR's commits. Push: history of the pushed commit. Values are always hidden |
+| SAST | Semgrep CE (`p/javascript`, `p/typescript`, `p/nodejs`) | Semgrep CE (`p/python`) | Off by default. Blocks on ERROR. Needs no installed dependencies. Source lines are removed from the stored SARIF |
 
 ### Policy job pattern (advanced)
 
@@ -999,13 +1067,16 @@ jobs:
 ### Permissions and security
 
 - Your `ci.yml`'s `permissions:` is the **maximum** the checks can use; each
-  job asks for less. Lint and the scans need `security-events: write` and
+  job asks for less. Lint, the scans and SAST need `security-events: write` and
   `actions: read`; the AI review needs `pull-requests: write`. GitHub checks
   every job against this maximum before the run starts, *even jobs whose check
   is turned off*, which is why all four lines are always required. Nothing
   ever gets `contents: write`.
 - Every third-party action is pinned to an exact commit. Downloaded tools
   (osv-scanner, gitleaks) are checked against a known SHA-256 before running.
+  Semgrep is a Python package, so it is installed from
+  `.github/actions/sast/requirements.lock`: an exact version, and a SHA-256 for
+  it and every dependency, with source builds disallowed.
 - Settings and PR data reach scripts only through environment variables,
   never pasted into commands. `pull_request_target` is never used.
 - Secret-scan results always hide the matched value.
@@ -1082,8 +1153,9 @@ repo, with both a passing and a deliberately failing PR for every check.
 | — | Caching, starter templates, cancel old runs, CI Result, AI review skips lockfile-only PRs | Released in `v1.3.0` |
 | — | Skip lint, tests and coverage on docs-only PRs | Released in `v1.4.0` |
 | — | Fixes: narrower docs-only skip list, secrets kept from the AI | Released in `v1.4.1` |
+| — | SAST (Semgrep CE; opt-in) | Built, awaiting review; not released |
 | 3 | Flutter | Not started |
 | 4 | Unity | Not started |
-| later | SAST, IaC scan, SBOM | Not started; rules already in [CHECK-POLICY.md](docs/CHECK-POLICY.md) |
+| later | IaC scan, SBOM | Not started; rules already in [CHECK-POLICY.md](docs/CHECK-POLICY.md) |
 
 Full release notes: [CHANGELOG.md](CHANGELOG.md).

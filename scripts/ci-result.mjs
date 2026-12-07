@@ -78,7 +78,7 @@ const fail = (message) => {
 };
 
 // The env var prefix each check's settings arrive under.
-const ENV_PREFIX = { lint: 'LINT', tests: 'UNIT_TEST', coverage: 'COVERAGE', dependencies: 'DEPENDENCY_SCAN', secrets: 'SECRET_SCAN' };
+const ENV_PREFIX = { lint: 'LINT', tests: 'UNIT_TEST', coverage: 'COVERAGE', dependencies: 'DEPENDENCY_SCAN', secrets: 'SECRET_SCAN', sast: 'SAST' };
 
 function boolEnv(name) {
   const v = process.env[name];

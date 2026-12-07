@@ -9,7 +9,8 @@
 #                    sent anywhere. Sets the `ready` output.
 #         review     runs AFTER the other checks have finished (pass or fail).
 #                    It reads their outputs (lint SARIF, test results,
-#                    coverage report, osv-scanner JSON, and the secret scan's
+#                    coverage report, osv-scanner JSON, the SAST scan's
+#                    rule/severity/file/line, and the secret scan's
 #                    rule/file/line only — never a secret's value or message)
 #                    plus the PR diff, asks the model for a
 #                    structured review (files the secret scan flagged are
@@ -109,6 +110,14 @@ inputs:
     description: "Whether the secret-scan check is turned on (review mode). With all five *_enabled set, the comment's table uses the CI Result wording. Empty: plain wording."
     required: false
     default: ''
+  sast_enabled:
+    description: "Whether the SAST check is turned on (review mode). Part of the CI Result wording of the comment's table. Empty counts as off."
+    required: false
+    default: 'false'
+  sast_result:
+    description: "Result of the SAST job (review mode)."
+    required: false
+    default: 'skipped'
   lint_result:
     description: "Result of the lint job: success, failure, cancelled or skipped (review mode)."
     required: false
@@ -308,6 +317,16 @@ runs:
         name: secret-scan-sarif
         path: ${{ runner.temp }}/llm-review/secrets
 
+    - name: Download SAST results
+      # Rule, severity, file and line only; the SAST action leaves the finding
+      # messages and source lines out of this file on purpose.
+      if: inputs.mode == 'review' && inputs.sast_result != 'skipped'
+      continue-on-error: true
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        name: sast-results
+        path: ${{ runner.temp }}/llm-review/sast
+
     - name: Review with the LLM
       if: inputs.mode == 'review'
       shell: bash
@@ -329,6 +348,7 @@ runs:
         COVERAGE_ENABLED: ${{ inputs.coverage_enabled }}
         DEPENDENCY_SCAN_ENABLED: ${{ inputs.dependency_scan_enabled }}
         SECRET_SCAN_ENABLED: ${{ inputs.secret_scan_enabled }}
+        SAST_ENABLED: ${{ inputs.sast_enabled }}
         LINT_RESULT: ${{ inputs.lint_result }}
         LINT_DIR: ${{ runner.temp }}/llm-review/lint
         UNIT_TEST_RESULT: ${{ inputs.unit_test_result }}
@@ -340,6 +360,8 @@ runs:
         DEPS_DIR: ${{ runner.temp }}/llm-review/deps
         SECRET_SCAN_RESULT: ${{ inputs.secret_scan_result }}
         SECRETS_DIR: ${{ runner.temp }}/llm-review/secrets
+        SAST_RESULT: ${{ inputs.sast_result }}
+        SAST_DIR: ${{ runner.temp }}/llm-review/sast
         HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         SKIPPED_UNCHANGED: ${{ inputs.skipped_unchanged }}
       run: |
