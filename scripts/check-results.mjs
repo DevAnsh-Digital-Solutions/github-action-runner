@@ -3,7 +3,7 @@
 // Shared by the AI review (scripts/llm-review.mjs) and the CI Result job
 // (scripts/ci-result.mjs): turns each check's real output files (lint SARIF,
 // test report, coverage report, osv-scanner JSON, secret-scan SARIF, SAST
-// findings summary) into
+// findings summary, Notion ticket result) into
 // compact facts and one status per check, and posts/updates a marked PR
 // comment. Nothing here talks to an LLM. Unit-tested in
 // tests/test_llm-review.mjs and tests/test_ci-result.mjs.
@@ -186,7 +186,28 @@ export function summarizeSast(text, { maxItems = 25 } = {}) {
   };
 }
 
-export const CHECK_TITLES = { lint: 'Lint', tests: 'Unit tests', coverage: 'Coverage', dependencies: 'Dependency scan', secrets: 'Secret scan', sast: 'SAST' };
+const TICKET_STATUSES = ['found', 'no-ref', 'not-found', 'skipped', 'error'];
+
+// summarizeTicket(text) -> {status, reason, id, criteriaTotal}
+// From ticket-result.json, the file the Notion ticket action writes for this
+// purpose: the lookup's status, ticket ID and criteria count only (never the
+// ticket's title or text).
+export function summarizeTicket(text) {
+  const j = JSON.parse(text);
+  if (!j || typeof j !== 'object' || !TICKET_STATUSES.includes(j.status)) {
+    throw new Error(`missing or unknown status — this does not look like a Notion ticket result (expected one of ${TICKET_STATUSES.join(', ')})`);
+  }
+  return {
+    status: j.status,
+    reason: shorten(j.reason ?? '', 300),
+    id: j.id ? shorten(j.id, 40) : null,
+    criteriaTotal: Number.isInteger(j.criteriaTotal) ? j.criteriaTotal : 0,
+  };
+}
+
+export const CHECK_TITLES = {
+  lint: 'Lint', tests: 'Unit tests', coverage: 'Coverage', dependencies: 'Dependency scan', secrets: 'Secret scan', sast: 'SAST', ticket: 'Notion ticket',
+};
 
 // sanitize(text) -> text that is safe to post: HTML escaped, @mentions
 // defused, and markdown link/image targets dropped (so a manipulated model
@@ -203,7 +224,7 @@ export function sanitize(text) {
 
 export const cell = (text) => sanitize(text).replace(/\|/g, '\\|').replace(/\n/g, ' ');
 
-// checkStatuses(checks) -> {lint, tests, coverage, dependencies, secrets, sast}, each
+// checkStatuses(checks) -> {lint, tests, coverage, dependencies, secrets, sast, ticket}, each
 // {state, text}. state: pass | warn | fail | skipped | nodata. Derived from the
 // real outputs, never from the model.
 export function checkStatuses(checks) {
@@ -260,6 +281,20 @@ export function checkStatuses(checks) {
       // Findings below fail_on don't fail the job: show them as a warning.
       : { state: job(a) === 'failure' ? 'fail' : 'warn', text: `${a.data.total} finding(s): ${parts}` };
   } else out.sast = noData(a);
+
+  const k = checks.ticket ?? notRun;
+  if (k.data) {
+    const d = k.data;
+    if (d.status === 'found') {
+      out.ticket = { state: 'pass', text: `${d.id ?? 'ticket'} found, ${d.criteriaTotal > 0 ? `${d.criteriaTotal} acceptance criteria` : 'no acceptance criteria listed'}` };
+    } else if (d.status === 'skipped') {
+      out.ticket = { state: 'skipped', text: `skipped: ${d.reason}` };
+    } else {
+      // A missing ticket fails the job only when one is required; otherwise
+      // the job passed and the row is a warning.
+      out.ticket = { state: job(k) === 'failure' ? 'fail' : 'warn', text: d.reason || d.status };
+    }
+  } else out.ticket = noData(k);
   return out;
 }
 
@@ -300,7 +335,7 @@ const TEST_FILES = ['jest-results.json', 'vitest-results.json', 'pytest-results.
 const COVERAGE_FILES = ['lcov.info', 'coverage-summary.json', 'coverage.xml'];
 
 // loadChecks({results, dirs, threshold, changedFiles}) ->
-//   {lint, tests, coverage, dependencies, secrets, sast}, each {jobResult, data, error}
+//   {lint, tests, coverage, dependencies, secrets, sast, ticket}, each {jobResult, data, error}
 // results: each job's result (success | failure | cancelled | skipped).
 // dirs: where each check's downloaded artifact lives (a missing dir is fine:
 // the check then has no data, and its status says so).
@@ -312,6 +347,7 @@ export function loadChecks({ results, dirs, threshold, changedFiles = [] }) {
     dependencies: loadCheck(results.dependencies, firstExisting(dirs.dependencies, ['osv-results.json']), (t) => summarizeDependencies(t)),
     secrets: loadCheck(results.secrets, findSarif(dirs.secrets), (t) => summarizeSecrets(t)),
     sast: loadCheck(results.sast, firstExisting(dirs.sast, ['sast-findings.json']), (t) => summarizeSast(t)),
+    ticket: loadCheck(results.ticket, firstExisting(dirs.ticket, ['ticket-result.json']), (t) => summarizeTicket(t)),
   };
 }
 
@@ -319,11 +355,17 @@ export function loadChecks({ results, dirs, threshold, changedFiles = [] }) {
 // Blocking decision (CI Result)
 // ---------------------------------------------------------------------------
 
-export const CHECK_KEYS = ['lint', 'tests', 'coverage', 'dependencies', 'secrets', 'sast'];
+export const CHECK_KEYS = ['lint', 'tests', 'coverage', 'dependencies', 'secrets', 'sast', 'ticket'];
+
+// Opt-in integrations whose table row is left out entirely while they are
+// turned off, so repos that never use them see no extra row.
+export const HIDDEN_WHEN_OFF = ['ticket'];
 
 // The env-var prefix each check's workflow inputs use: <PREFIX>_ENABLED,
 // <PREFIX>_RESULT and <PREFIX>_DIR (read by ci-result.mjs and llm-review.mjs).
-export const ENV_PREFIX = { lint: 'LINT', tests: 'UNIT_TEST', coverage: 'COVERAGE', dependencies: 'DEPENDENCY_SCAN', secrets: 'SECRET_SCAN', sast: 'SAST' };
+export const ENV_PREFIX = {
+  lint: 'LINT', tests: 'UNIT_TEST', coverage: 'COVERAGE', dependencies: 'DEPENDENCY_SCAN', secrets: 'SECRET_SCAN', sast: 'SAST', ticket: 'NOTION_TICKET',
+};
 
 // The checks enable_skip_unchanged may skip on a PR that changes only
 // skip-listed files. The secret, dependency and SAST scans are never skipped.

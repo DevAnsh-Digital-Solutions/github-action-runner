@@ -15,6 +15,7 @@ this file in the same PR.
 | SAST | PRs targeting `main`/`release/*` + nightly | Blocking on CRITICAL, advisory below |
 | IaC scan | PRs touching IaC paths only | Blocking |
 | LLM PR review | PRs, on the branches a consumer opts in (recommended: targeting `main`) | Advisory — never blocking |
+| Notion ticket link | PRs, where a consumer opts in (`enable_notion_ticket`, default off) | Advisory by default; blocking on a missing ticket only with `notion_require_ticket`. The AI's per-criterion verdict is advisory — never blocking |
 | SBOM generation | Push/tag on `main` | Non-blocking artifact |
 
 ## Why each row is scoped the way it is
@@ -76,6 +77,19 @@ merges on it would make CI flaky and erode trust in the check. It reviews the
 PR diff together with the lint, unit-test and coverage results, and posts one
 comment. A missing or rejected `AI_TOKEN` is reported by a separate
 token-check job and fails only that LLM job; no other check is affected.
+
+**Notion ticket link** runs only on pull requests, only where a consumer opts
+in (`enable_notion_ticket`, default `false`). Whether a PR names a ticket that
+exists in the database is deterministic, so a consumer may make it blocking
+(`notion_require_ticket: true`); by default a missing ticket is a warning. A
+setup problem (missing or rejected `NOTION_TOKEN`, database not shared with
+the integration, ambiguous ID property) always fails, because it will not fix
+itself and would otherwise hide the check. Notion being unreachable fails only
+when a ticket is required (fail-open while advisory). The comparison of the
+diff against the ticket's acceptance criteria is done by the LLM, so it is
+part of the LLM PR review and is advisory like the rest of it. On public
+repos the ticket's content is kept out of comments, summaries and artifacts
+by default (`notion_ticket_details: auto`).
 
 **SBOM generation** runs on push/tag to `main` and produces a non-blocking
 artifact. It's a compliance/traceability output, not a gate — generating it

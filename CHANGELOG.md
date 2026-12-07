@@ -6,6 +6,47 @@ tag `v1` points at the latest `v1.x.y` (see
 
 ---
 
+## v2.0.0 — Notion ticket link (2026-12-07)
+
+Additive and **off by default**: a new `enable_notion_ticket` flag, its
+settings, a `notion_token` secret, and a **Notion Ticket** job. Repos that do
+not opt in see no change (its CI Result and AI review rows are hidden while it
+is off). Tagged `v2.0.0` at the maintainer's request; the change itself is
+not breaking, and `v1` (= `v1.5.0`) keeps working. **Not yet validated on a
+consumer repo**, not merged to `main`, and no moving `v2` tag yet.
+
+- **Finding the ticket.** The PR names its ticket by the Notion database's
+  Unique ID (`TASK-142`) in the PR title, then the branch name, or by a Notion
+  page link (or the ID) in the description. Only the prefix and digits are
+  matched; the PR text is read from the event file, never passed through a
+  shell.
+- **The check** (`.github/actions/notion-ticket`, `scripts/notion-ticket.mjs`)
+  reads the ticket with Notion API version `2022-06-28` and writes its link,
+  Notion status and acceptance criteria (list items under a heading matching
+  `notion_criteria_heading`, else every to-do) to the job summary and, with
+  the AI review off, as one PR comment updated on each run.
+- **Blocking.** A missing or unknown ticket is a warning by default and fails
+  the check (and CI Result) with `notion_require_ticket: true`. Setup problems
+  (missing or rejected token, database not shared, ambiguous ID property)
+  always fail. Notion being unreachable fails only when a ticket is required.
+  Bots in `notion_exempt_authors` and fork PRs without the secret are skipped;
+  with `notion_id_prefix`, a fork PR is still checked for an ID.
+- **AI review.** With `enable_llm_review` also on, the review job reads the
+  ticket itself (its content never goes through an artifact), sends it to the
+  model as untrusted data next to the diff, and asks for one verdict per
+  acceptance criterion: met, partly met, missing or unclear, with a note. The
+  comment gets a ticket line (`1 of 3 acceptance criteria met (AI)`) and a
+  sixth section, *Ticket requirements*. Advisory, like the rest of the review.
+  A ticket that cannot be read is a warning; the review goes on without it.
+- **Public repos.** `notion_ticket_details: auto` (default) shows only the
+  ticket ID, link and per-criterion ✅/❌ on public repos: no title, criteria
+  text or AI notes in comments, summaries or the `llm-review` artifact. The
+  `notion-ticket-result` artifact never holds more than status, ID and URL.
+- **CI Result and the AI review table** get a *Notion ticket* row when the
+  check is on.
+
+---
+
 ## v1.5.0 — 2026-12-07 — SAST (Semgrep Community Edition)
 
 Released from `v1.5.0-rc.2` with no code changes; only the internal refs moved

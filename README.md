@@ -14,6 +14,7 @@ the checks you want, and get:
 | **Secret scan** | Looks for passwords and keys committed by mistake | anything is found |
 | **SAST** (optional) | Reads your code for insecure patterns such as command injection and weak crypto (Semgrep) | an **ERROR**-level finding is found (lower levels are shown, never block) |
 | **AI review** (optional) | An AI model explains the results above and reviews the code in a PR comment | **never** — it only comments |
+| **Notion ticket** (optional) | Finds the PR's Notion ticket and lists its acceptance criteria; with the AI review on, the AI checks each criterion against the code | only if you turn on `notion_require_ticket` and the PR names no ticket |
 
 All the check logic lives here, so every repo gets the same behaviour, and fixes
 reach everyone at once.
@@ -504,7 +505,8 @@ More language-specific examples: [docs/consumers/typescript.md](docs/consumers/t
 | **AI review needs** `AI_TOKEN` and `llm_model`. | The *AI Review (token check)* job fails with a message naming what's missing. Your other checks are not affected. |
 | **AI review only runs on pull requests.** | On a push it is skipped with a notice. |
 | **AI review reads every check that ran** (lint, tests, coverage, dependency scan, secret scan, SAST). | Checks you turned off show as "not run"; if all are off, it reviews only the code changes. |
-| **Every check except the AI review and SAST is on by default.** | Leaving a flag out means *on*. Write `false` to turn a check off. The AI review and SAST are **off** until you write `true`. |
+| **Every check except the AI review, SAST and the Notion ticket is on by default.** | Leaving a flag out means *on*. Write `false` to turn a check off. The AI review, SAST and the Notion ticket are **off** until you write `true`. |
+| **The Notion ticket needs** `notion_database_id` and the `NOTION_TOKEN` secret. | Without the ID, *Validate inputs* stops the run at once. Without the secret, the *Notion Ticket* job fails with a message saying how to add it. |
 | **One check alone is fine.** Turning on just one check runs just that check. | — |
 
 ---
@@ -783,6 +785,111 @@ write `enable_sast: true` to turn it on.
   the version check are off. Semgrep itself is installed from a lock file with
   a SHA-256 for every package.
 
+### Notion ticket
+
+Each PR can be linked to its ticket in a Notion database. The **Notion Ticket**
+check finds the ticket, shows its status and its **acceptance criteria as a
+checklist**, and — with the AI review on — the AI checks **each criterion**
+against the code and says which are met. It is **off by default**.
+
+**How a PR names its ticket** (first match wins):
+
+1. the ticket ID in the **PR title**: `[TASK-142] Fix login on Safari`
+2. the ticket ID in the **branch name**: `feature/task-142-login`
+3. a **Notion link** to the ticket in the PR description
+4. the ticket ID anywhere in the PR description
+
+The ID is the database's **ID** property (Notion's "Unique ID": a prefix and a
+number, such as `TASK-142`). Upper or lower case and `-` or `_` both match.
+
+**Setup (once per database, then once per repo):**
+
+1. In Notion, add an **ID** property to the ticket database if it has none, and
+   give it a prefix (for example `TASK`).
+2. Create an integration at
+   [notion.so/profile/integrations](https://www.notion.so/profile/integrations)
+   (type *Internal*). Under *Capabilities*, **Read content** is all it needs:
+   untick *Update* and *Insert content*. Copy its **Internal Integration
+   Secret**.
+3. Open the ticket database in Notion → **•••** → **Connections** → add the
+   integration. Without this step Notion answers "not found".
+4. In your repo: Settings → Secrets and variables → Actions → new secret
+   **`NOTION_TOKEN`** with the integration secret.
+5. Copy the database ID: the 32 characters in the database's URL before `?v=`
+   (`https://www.notion.so/acme/`**`0123456789abcdef0123456789abcdef`**`?v=…`).
+6. Turn it on in your `ci.yml`:
+
+```yaml
+    with:
+      enable_notion_ticket: true
+      notion_database_id: 0123456789abcdef0123456789abcdef   # CHANGE ME
+      notion_require_ticket: false     # true: block PRs that name no ticket
+    secrets:
+      notion_token: ${{ secrets.NOTION_TOKEN }}
+      ai_token: ${{ secrets.AI_TOKEN }}         # if the AI review is on
+```
+
+**Acceptance criteria** are the list items (bullets, numbers or to-dos) under
+a heading containing *Acceptance criteria* in the ticket. Change the heading
+with `notion_criteria_heading`. A ticket with no such heading uses its to-do
+items instead.
+
+**What you get on the PR.** With the AI review **off**, one comment:
+
+```text
+🎫 Ticket TASK-142 — Fix login on Safari          (links to Notion)
+Status in Notion: In progress
+Acceptance criteria (3)
+- [x] Login works on Safari 17
+- [ ] Error message shown on a bad password
+- [ ] Session survives a page reload
+```
+
+With the AI review **on**, there is no separate comment: the AI review comment
+gets a ticket line and a sixth section that judges each criterion from the
+code:
+
+```text
+Ticket: TASK-142 — Fix login on Safari · Notion status: In progress · 1 of 3 acceptance criteria met (AI)
+…
+6. Ticket requirements
+   The PR fixes the Safari login but not the error message.
+   - ✅ Met — Login works on Safari 17
+       src/auth/session.ts now sets SameSite=None.
+   - ❌ Missing — Error message shown on a bad password
+       No change to the login form.
+   - ❔ Unclear — Session survives a page reload
+   - [ ] 🟠 Medium — Show an error on a bad password
+         💡 Fix: …
+```
+
+- **What blocks.** By default nothing: a PR with no ticket gets a warning and
+  ⚠️ in CI Result. With `notion_require_ticket: true`, a PR that names no
+  ticket, or one that isn't in the database, fails **Notion Ticket** and so
+  **CI Result**. The AI's verdict on the criteria **never** blocks, like the
+  rest of the AI review. A setup problem (wrong secret, database not shared,
+  two ID properties) always fails, so it can't go unnoticed.
+- **Public repos.** Comments, job summaries and artifacts of a public repo
+  are readable by anyone. On a public repo the ticket's **title, criteria and
+  the AI's notes about them are not shown**: only the ID, the link, and ✅/❌
+  per criterion number. Set `notion_ticket_details: full` to show them anyway,
+  or `link` to hide them on a private repo too. The AI still reads the ticket
+  either way.
+- **Your ticket leaves Notion.** With the AI review on, the ticket's text goes
+  to your AI provider together with the code changes (key-like values are
+  masked first, as for code).
+- **Bots and forks.** PRs by `dependabot[bot]` and `renovate[bot]` are skipped
+  (`notion_exempt_authors`). GitHub does not give fork PRs your secrets, so a
+  fork PR is skipped too; with `notion_id_prefix` set, a required ticket ID is
+  still checked in the title, just not looked up in Notion.
+- **Fixed the title?** The `pull_request` trigger does not re-run on a title
+  edit by default. Push again, re-run the job, or add
+  `types: [opened, synchronize, reopened, edited]` to your trigger (that
+  re-runs every check on each title or description edit).
+- **Notion API version.** The check uses Notion's API version `2022-06-28`.
+  A database with more than one data source (a newer Notion feature) may be
+  refused by that version; use a database with one data source.
+
 ### Skip docs-only PRs
 
 A PR that only changes a README or other docs can skip lint, unit tests and
@@ -880,7 +987,24 @@ Everything goes under `with:` in your `ci.yml`.
 | `llm_timeout_seconds` | `120` | How long to wait for the AI |
 | `llm_max_output_tokens` | `4096` | Reply length limit (used by Anthropic only) |
 
-**Secret:** `ai_token` — only needed for the AI review.
+**Notion ticket settings** ([how](#notion-ticket))
+
+| Setting | Default | What it does |
+|---|---|---|
+| `enable_notion_ticket` | `false` | Notion ticket check on/off (pull requests only) |
+| `notion_database_id` | *none — required* | The ticket database: the 32 characters in its URL |
+| `notion_require_ticket` | `false` | `true`: fail when the PR names no ticket, names one not in the database, or Notion can't be reached |
+| `notion_id_property` | the database's only ID property | Name of the Unique ID property, if it has more than one |
+| `notion_id_prefix` | the ID property's prefix | Ticket prefix (`TASK`). Also lets fork PRs be checked for an ID |
+| `notion_status_property` | the database's only Status property | Status shown next to the ticket |
+| `notion_criteria_heading` | `Acceptance criteria` | Heading whose list items are the criteria |
+| `notion_max_criteria` | `20` | Most criteria listed and judged |
+| `notion_max_ticket_kb` | `16` | Most ticket text read (and sent to the AI) |
+| `notion_ticket_details` | `auto` | `full`, `link` (ID and link only) or `auto` (`link` on public repos) |
+| `notion_exempt_authors` | `dependabot[bot],renovate[bot]` | PR authors that are not checked |
+
+**Secrets:** `ai_token` — only needed for the AI review. `notion_token` — only
+needed for the Notion ticket.
 
 **Fixed for now** (not changeable from `ci.yml` yet): ESLint fails on errors
 only (not warnings); the dependency scan blocks on HIGH and CRITICAL; tests and
@@ -923,6 +1047,13 @@ coverage files are auto-detected; Node.js 20; Python dev extra `dev`.
 | `llm_model is empty` | AI review on without a model | Add `llm_model` |
 | *"Invalid workflow file … nested job '…' is requesting 'pull-requests: write' (or 'security-events: write'), but is only allowed '…: none'"* and **no jobs run** | Your `ci.yml`'s `permissions:` block is missing one of the four required lines. GitHub checks this even for checks you turned off | Copy the `permissions:` block from any [scenario](#3-pick-your-scenario-copy-paste) (all four lines) |
 | AI review ran, but no comment | PR from a fork (its token is read-only) | Expected; the review is still on the Summary page |
+| `NOTION_TOKEN is not set` | Secret missing or not passed in `secrets:` | Add the secret and `notion_token: ${{ secrets.NOTION_TOKEN }}` |
+| Notion: *token was rejected (HTTP 401)* | Wrong or revoked integration secret | Copy the secret again from the integration's page |
+| Notion: *the ticket database … was not found* | The database is not shared with the integration, or the ID is wrong | Database → ••• → Connections → add the integration; check the 32 characters |
+| Notion: *2 Unique ID properties* | The database has more than one ID property | Set `notion_id_property` |
+| Notion: *TASK-142 … is not in the ticket database* | A typo, or the ticket lives in another database | Fix the ID in the title or branch |
+| Notion ticket found but *no acceptance criteria* | No heading matching `notion_criteria_heading` with a list under it, and no to-dos | Add an *Acceptance criteria* heading with bullet points or to-dos |
+| Edited the PR title but the ticket check still fails | A title edit doesn't re-run `pull_request` workflows by default | Push again or re-run the job ([details](#notion-ticket)) |
 | AI review says *"no output available"* for a check | That check crashed before saving its report | Open that check's log |
 | "I pushed but the AI comment didn't change" | It **edits** the same comment | Scroll up to the comment; it shows "edited" and the new commit at the bottom |
 
@@ -1078,7 +1209,7 @@ jobs:
 
 - Your `ci.yml`'s `permissions:` is the **maximum** the checks can use; each
   job asks for less. Lint, the scans and SAST need `security-events: write` and
-  `actions: read`; the AI review needs `pull-requests: write`. GitHub checks
+  `actions: read`; the AI review and the Notion ticket need `pull-requests: write`. GitHub checks
   every job against this maximum before the run starts, *even jobs whose check
   is turned off*, which is why all four lines are always required. Nothing
   ever gets `contents: write`.
@@ -1093,6 +1224,12 @@ jobs:
 - The AI never receives a file the secret scan flagged, and well-known key
   formats are masked in everything it receives; with the scan on but no
   report, no AI call is made ([details](#before-using-it-on-real-projects)).
+- `NOTION_TOKEN` is sent only to `api.notion.com`, in a request header, and
+  is removed from every error message; a read-only integration is enough. The
+  ticket is treated as untrusted like the PR (the AI is told to ignore
+  instructions inside it), only Notion page URLs are ever linked, and the
+  `notion-ticket-result` artifact holds the status, ID and URL only, never the
+  ticket's content.
 - `AI_TOKEN` is sent only in a request header, only to an `https://` address,
   and is removed from every error message. PR content is treated as untrusted:
   the AI is told to ignore instructions inside it, its reply must match a
@@ -1104,7 +1241,8 @@ jobs:
 | Use | When |
 |---|---|
 | `@v1` | **Recommended.** Always the latest `v1.x.y`; you get fixes automatically. |
-| `@v1.5.0` | You want nothing to change until you update it yourself (latest release). |
+| `@v2.0.0` | Adds the Notion ticket check (opt-in). Not yet validated on a consumer repo; `v1` does not include it. |
+| `@v1.5.0` | You want nothing to change until you update it yourself (latest `v1` release). |
 | `@v1.4.1` | Previous release; no SAST. |
 | `@v1.4.0` | Don't: its docs-only skip list skips code and test data, and its AI review sends committed secrets to the provider. Fixed in `v1.4.1`. |
 | `@v1.3.0` | Previous release; no skipping on docs-only PRs. |
@@ -1166,6 +1304,7 @@ repo, with both a passing and a deliberately failing PR for every check.
 | — | Skip lint, tests and coverage on docs-only PRs | Released in `v1.4.0` |
 | — | Fixes: narrower docs-only skip list, secrets kept from the AI | Released in `v1.4.1` |
 | — | SAST (Semgrep CE; opt-in) | Released in `v1.5.0` |
+| — | Notion ticket link, acceptance criteria and AI criteria check (opt-in) | Tagged `v2.0.0`; not validated on a consumer repo yet |
 | 3 | Flutter | Not started |
 | 4 | Unity | Not started |
 | later | IaC scan, SBOM | Not started; rules already in [CHECK-POLICY.md](docs/CHECK-POLICY.md) |

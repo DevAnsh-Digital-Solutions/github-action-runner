@@ -340,6 +340,37 @@ test('upsertComment: requires a marker and only edits its own marked comment', a
   assert.deepEqual(calls, ['GET', 'POST']);
 });
 
+// --- Notion ticket (enable_notion_ticket) ---
+
+test('CLI render: the ticket row is left out while the check is off or unset', () => {
+  const r = runCli(() => ({}));
+  assert.equal(r.status, 0, r.stderr);
+  assert.doesNotMatch(readFileSync(join(r.dir, 'out', 'ci-result.md'), 'utf8'), /Notion ticket/);
+  const off = runCli(() => ({ NOTION_TICKET_ENABLED: 'false', NOTION_TICKET_RESULT: 'skipped' }));
+  assert.doesNotMatch(readFileSync(join(off.dir, 'out', 'ci-result.md'), 'utf8'), /Notion ticket/);
+});
+
+test('CLI render: a found ticket passes; a missing required ticket blocks with its reason', () => {
+  const write = (dir, data) => { mkdirSync(join(dir, 't')); writeFileSync(join(dir, 't', 'ticket-result.json'), JSON.stringify(data)); return join(dir, 't'); };
+  const ok = runCli((dir) => ({ NOTION_TICKET_ENABLED: 'true', NOTION_TICKET_RESULT: 'success', NOTION_TICKET_DIR: write(dir, { status: 'found', id: 'TASK-7', criteriaTotal: 2 }) }));
+  assert.match(ok.output, /passed=true/);
+  assert.match(readFileSync(join(ok.dir, 'out', 'ci-result.md'), 'utf8'), /\| Notion ticket \| ✅ \| TASK-7 found, 2 acceptance criteria \|/);
+  const bad = runCli((dir) => ({ NOTION_TICKET_ENABLED: 'true', NOTION_TICKET_RESULT: 'failure', NOTION_TICKET_DIR: write(dir, { status: 'no-ref', reason: 'no ticket found in the PR' }) }));
+  assert.match(bad.output, /passed=false/);
+  assert.match(bad.stdout, /::error::Notion ticket: failed/);
+  assert.match(readFileSync(join(bad.dir, 'out', 'ci-result.md'), 'utf8'), /\| Notion ticket \| ❌ \| no ticket found in the PR \|/);
+});
+
+test('CLI render: an advisory missing ticket is ⚠️ and does not block', () => {
+  const r = runCli((dir) => {
+    mkdirSync(join(dir, 't'));
+    writeFileSync(join(dir, 't', 'ticket-result.json'), JSON.stringify({ status: 'not-found', reason: 'TASK-9 is not in the ticket database' }));
+    return { NOTION_TICKET_ENABLED: 'true', NOTION_TICKET_RESULT: 'success', NOTION_TICKET_DIR: join(dir, 't') };
+  });
+  assert.match(r.output, /passed=true/);
+  assert.match(readFileSync(join(r.dir, 'out', 'ci-result.md'), 'utf8'), /\| Notion ticket \| ⚠️ \| TASK-9 is not in the ticket database \|/);
+});
+
 for (const { name, fn } of queue) {
   try {
     await fn();

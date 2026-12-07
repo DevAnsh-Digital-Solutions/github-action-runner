@@ -58,6 +58,7 @@ This table is the source of truth. Implement defaults to match it.
 | SAST | PRs targeting `main`/`release/*` + nightly | Blocking on CRITICAL, advisory below |
 | IaC scan | PRs touching IaC paths only | Blocking |
 | LLM PR review | PRs only, on the target branches each consumer opts in (`enable_llm_review`, default off; recommended: PRs targeting `main`) | **Advisory — never blocking** |
+| Notion ticket link | PRs only, where a consumer opts in (`enable_notion_ticket`, default off) | Advisory; blocking on a missing ticket only with `notion_require_ticket`. The AI's per-criterion verdict is **never blocking** |
 | SBOM generation | Push/tag on `main` | Non-blocking artifact |
 
 Rationale to preserve: deterministic tools block; non-deterministic (LLM) tools comment only. Expensive/slow checks are reserved for `main`-targeting PRs so feature-branch iteration stays fast.

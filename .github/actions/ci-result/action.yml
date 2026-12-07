@@ -3,7 +3,8 @@
 # What: The "CI Result" job's action. Runs last, after every check job, and
 #       produces ONE result for the whole run:
 #         - one table in the job summary with every check's outcome and its
-#           key numbers (findings, test counts, coverage %, vulnerabilities, SAST findings),
+#           key numbers (findings, test counts, coverage %, vulnerabilities, SAST findings,
+#           the linked Notion ticket),
 #           read from the files the checks uploaded;
 #         - optionally the same table as a PR comment, created once and
 #           updated on each push (input post_comment, default off);
@@ -66,6 +67,14 @@ inputs:
     default: 'false'
   sast_result:
     description: "Result of the SAST job."
+    required: false
+    default: 'skipped'
+  notion_ticket_enabled:
+    description: "'true' when the Notion ticket check is turned on. 'false' (default) leaves its row out of the table."
+    required: false
+    default: 'false'
+  notion_ticket_result:
+    description: "Result of the Notion ticket job."
     required: false
     default: 'skipped'
   coverage_threshold:
@@ -156,6 +165,15 @@ runs:
         name: sast-results
         path: ${{ runner.temp }}/ci-result/sast
 
+    - name: Download the Notion ticket result
+      # Status, ticket ID and URL only: never the ticket's content.
+      if: inputs.notion_ticket_result != 'skipped'
+      continue-on-error: true
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        name: notion-ticket-result
+        path: ${{ runner.temp }}/ci-result/ticket
+
     - name: Build the result table
       id: render
       shell: bash
@@ -181,6 +199,9 @@ runs:
         SAST_ENABLED: ${{ inputs.sast_enabled }}
         SAST_RESULT: ${{ inputs.sast_result }}
         SAST_DIR: ${{ runner.temp }}/ci-result/sast
+        NOTION_TICKET_ENABLED: ${{ inputs.notion_ticket_enabled }}
+        NOTION_TICKET_RESULT: ${{ inputs.notion_ticket_result }}
+        NOTION_TICKET_DIR: ${{ runner.temp }}/ci-result/ticket
         HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
         SKIPPED_UNCHANGED: ${{ inputs.skipped_unchanged }}
       run: |

@@ -1,0 +1,156 @@
+# .github/actions/notion-ticket/action.yml
+#
+# What: Links a pull request to its Notion ticket. Finds the ticket the PR
+#       names (ticket ID such as TASK-142 in the PR title or branch name, or a
+#       Notion page link in the description), reads it from the configured
+#       Notion database, and writes:
+#         - the ticket (link, status, acceptance criteria as a checklist) to
+#           the job summary and, with post_comment, as one PR comment that is
+#           created once and updated on each run;
+#         - a small notion-ticket-result artifact (status, ticket ID and URL
+#           only: never the title, criteria or text) for CI Result and the AI
+#           review's table.
+#       The AI review reads the ticket itself (llm-review action) to check the
+#       diff against the criteria; this action only links and lists.
+# Languages: language-agnostic (reads the PR event and Notion), so js, ts,
+#       python, flutter and unity are all accepted.
+# Needs: node (preinstalled on GitHub-hosted runners); the Notion integration
+#       secret as notion_token (pass the NOTION_TOKEN secret) with the ticket
+#       database shared to that integration; the database ID; with
+#       post_comment, a job token with pull-requests: write. No checkout.
+# Exits non-zero on: a setup problem (missing or rejected token, database not
+#       found or not shared, an ambiguous or wrong property, a bad input),
+#       always; with require_ticket 'true', also when the PR names no ticket,
+#       names one that is not in the database, or Notion cannot be reached.
+#       With require_ticket 'false' those three are warnings (advisory).
+#       Pushes, nightly runs, exempt authors and fork PRs without the secret
+#       are skipped with a notice, never failed.
+name: Notion Ticket
+description: Finds the PR's Notion ticket, shows its acceptance criteria, and optionally requires one.
+
+inputs:
+  notion_token:
+    description: "Notion internal integration secret (pass the NOTION_TOKEN secret)."
+    required: false
+    default: ''
+  database_id:
+    description: "ID of the Notion ticket database: the 32 hex digits in its URL."
+    required: true
+  require_ticket:
+    description: "'true' fails the check when the PR names no ticket, names one that is not in the database, or Notion cannot be reached. 'false' (default) only warns."
+    required: false
+    default: 'false'
+  id_property:
+    description: "Name of the database's Unique ID property. Empty: the database's only Unique ID property."
+    required: false
+    default: ''
+  id_prefix:
+    description: "Ticket ID prefix (TASK for TASK-142). Empty: the Unique ID property's own prefix. Also lets fork PRs, which get no secret, be checked for an ID."
+    required: false
+    default: ''
+  status_property:
+    description: "Name of the Status property shown next to the ticket. Empty: the database's only Status property, if any."
+    required: false
+    default: ''
+  criteria_heading:
+    description: "Heading text (case ignored, contains-match) whose list items are the acceptance criteria. With no such heading, every to-do item on the page counts."
+    required: false
+    default: 'Acceptance criteria'
+  max_criteria:
+    description: "Maximum number of acceptance criteria listed."
+    required: false
+    default: '20'
+  max_ticket_kb:
+    description: "Maximum size of the ticket text read, in KB."
+    required: false
+    default: '16'
+  details:
+    description: "What of the ticket is shown in comments, summaries and artifacts: 'full' (title, status, criteria), 'link' (ID and link only) or 'auto' (default: 'link' on a public repo, 'full' otherwise)."
+    required: false
+    default: 'auto'
+  exempt_authors:
+    description: "Comma or newline separated PR authors whose PRs are not checked (bots that never name a ticket)."
+    required: false
+    default: 'dependabot[bot],renovate[bot]'
+  post_comment:
+    description: "'true' posts the ticket as a PR comment. central-ci.yml turns it off when the AI review is on, whose comment carries the ticket instead."
+    required: false
+    default: 'true'
+  github_token:
+    description: "Token used to post the PR comment. Needs pull-requests: write."
+    required: false
+    default: ${{ github.token }}
+
+runs:
+  using: composite
+  steps:
+    - name: Validate inputs
+      shell: bash
+      env:
+        REQUIRE_TICKET: ${{ inputs.require_ticket }}
+        POST_COMMENT: ${{ inputs.post_comment }}
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
+        source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
+        case "${REQUIRE_TICKET}" in
+          true|false) ;;
+          *) die "invalid require_ticket '${REQUIRE_TICKET}'. Expected 'true' or 'false'." ;;
+        esac
+        case "${POST_COMMENT}" in
+          true|false) ;;
+          *) die "invalid post_comment '${POST_COMMENT}'. Expected 'true' or 'false'." ;;
+        esac
+        require_cmd node "it reads the ticket from Notion; it is preinstalled on GitHub-hosted runners"
+
+    - name: Find the ticket
+      id: check
+      shell: bash
+      env:
+        NOTION_TOKEN: ${{ inputs.notion_token }}
+        NOTION_DATABASE_ID: ${{ inputs.database_id }}
+        NOTION_REQUIRE_TICKET: ${{ inputs.require_ticket }}
+        NOTION_ID_PROPERTY: ${{ inputs.id_property }}
+        NOTION_ID_PREFIX: ${{ inputs.id_prefix }}
+        NOTION_STATUS_PROPERTY: ${{ inputs.status_property }}
+        NOTION_CRITERIA_HEADING: ${{ inputs.criteria_heading }}
+        NOTION_MAX_CRITERIA: ${{ inputs.max_criteria }}
+        NOTION_MAX_TICKET_KB: ${{ inputs.max_ticket_kb }}
+        NOTION_TICKET_DETAILS: ${{ inputs.details }}
+        NOTION_EXEMPT_AUTHORS: ${{ inputs.exempt_authors }}
+        POST_COMMENT: ${{ inputs.post_comment }}
+        OUTPUT_DIR: ${{ runner.temp }}/notion-ticket/out
+        HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      run: |
+        set -euo pipefail
+        # The PR title, branch and description are untrusted: the script reads
+        # them from the event file ($GITHUB_EVENT_PATH), never from this shell.
+        # It writes the summary, the comment file and comment=true|false to
+        # GITHUB_OUTPUT before it exits, so the steps below still run on a
+        # failure.
+        node "${GITHUB_ACTION_PATH}/../../../scripts/notion-ticket.mjs" check
+
+    - name: Post the PR comment
+      # always(): a missing required ticket fails the step above, and that is
+      # exactly when the PR author most needs the comment saying what to add.
+      if: always() && steps.check.outputs.comment == 'true'
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github_token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        COMMENT_FILE: ${{ runner.temp }}/notion-ticket/out/ticket-comment.md
+      run: |
+        set -euo pipefail
+        # A comment that cannot be posted (fork PR, read-only token) is a
+        # warning: the same text is in the job summary.
+        node "${GITHUB_ACTION_PATH}/../../../scripts/notion-ticket.mjs" post "${COMMENT_FILE}"
+
+    - name: Upload the result
+      # Status, ticket ID and URL only (see the header): safe on public repos.
+      if: ${{ !cancelled() }}
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: notion-ticket-result
+        path: ${{ runner.temp }}/notion-ticket/out/ticket-result.json
+        if-no-files-found: ignore # an invalid input stops the run before a result exists
+        retention-days: 14

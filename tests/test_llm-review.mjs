@@ -31,6 +31,10 @@ import {
   redactSecrets,
   sameFile,
   secretScanUnavailable,
+  ticketLine,
+  ticketForModel,
+  validateCriteria,
+  publicReview,
 } from '../scripts/llm-review.mjs';
 import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
@@ -811,7 +815,7 @@ test('renderMarkdown: the AI model line counts withheld files and masked values'
 const SCRIPT = fileURLToPath(new URL('../scripts/llm-review.mjs', import.meta.url));
 const REPLY = JSON.stringify({ choices: [{ message: { content: JSON.stringify(good({})) } }] });
 
-async function runReviewCli({ diff, sarif, secretResult = 'failure', secretsEnabled = 'true' }) {
+async function runReviewCli({ diff, sarif, secretResult = 'failure', secretsEnabled = 'true', ticket = null, reply = REPLY }) {
   const bodies = [];
   const server = createServer((req, res) => {
     let body = '';
@@ -819,7 +823,7 @@ async function runReviewCli({ diff, sarif, secretResult = 'failure', secretsEnab
     req.on('end', () => {
       bodies.push(body);
       res.writeHead(200, { 'content-type': 'application/json' });
-      res.end(REPLY);
+      res.end(reply);
     });
   });
   await new Promise((r) => server.listen(0, '127.0.0.1', r));
@@ -836,6 +840,10 @@ async function runReviewCli({ diff, sarif, secretResult = 'failure', secretsEnab
     LINT_RESULT: 'skipped', UNIT_TEST_RESULT: 'skipped', COVERAGE_RESULT: 'skipped', DEPENDENCY_SCAN_RESULT: 'skipped', SECRET_SCAN_RESULT: secretResult,
     SECRETS_DIR: join(dir, 'secrets'), GITHUB_WORKSPACE: '/w', LANGUAGE: 'python',
   };
+  if (ticket) {
+    writeFileSync(join(dir, 'ticket.json'), JSON.stringify(ticket));
+    Object.assign(env, { TICKET_FILE: join(dir, 'ticket.json'), NOTION_TICKET_ENABLED: 'true', NOTION_TICKET_RESULT: 'success' });
+  }
   const child = spawn(process.execPath, [SCRIPT, 'review'], { env });
   let out = '';
   child.stdout.on('data', (c) => { out += c; });
@@ -883,6 +891,130 @@ test('review CLI: secret scan on but no report means no model call (fail closed)
   assert.equal(r.code, 0, r.out);
   assert.equal(r.bodies.length, 0, 'the model was called');
   assert.match(r.md, /not called: the secret scan results are unavailable/);
+});
+
+// --- Notion ticket ---
+
+const TICKET = {
+  status: 'found', details: 'full', id: 'TASK-142', url: 'https://www.notion.so/Fix-login-fedcba9876543210fedcba9876543210',
+  title: 'Fix login on Safari', ticketStatus: 'In progress', criteriaTotal: 3, textTruncated: false,
+  criteria: [{ text: 'Login works on Safari', checked: true }, { text: 'Error shown on bad password', checked: null }, { text: 'Design signs off', checked: null }],
+  text: '## Acceptance criteria\n- [x] Login works on Safari',
+};
+const ticketReview = (over = {}) => good({
+  ticket: {
+    assessment: 'Mostly done.',
+    criteria: [{ n: 1, status: 'met', note: 'src/b.ts handles Safari.' }, { n: 2, status: 'missing', note: 'No error message.' }],
+    items: [{ severity: 'medium', title: 'Show an error on a bad password', detail: 'Criterion 2 is not done.' }],
+    ...over,
+  },
+});
+
+test('buildPrompt: without a ticket the prompt has no ticket section; with one it asks for one verdict per criterion', () => {
+  const plain = buildPrompt({ language: 'ts', checks: {}, diff: diffFixture(), maxFindings: 5, nonce: 'n' });
+  assert.match(plain.system, /Review all five areas/);
+  assert.doesNotMatch(plain.system + plain.user, /ticket/i);
+  const p = buildPrompt({ language: 'ts', checks: {}, diff: diffFixture(), maxFindings: 5, ticket: TICKET, nonce: 'n' });
+  assert.match(p.system, /Review all six areas/);
+  assert.match(p.system, /n = 1 to 3/);
+  assert.match(p.system, /"criteria"/);
+  // The ticket is inside the untrusted block, after the diff.
+  const block = p.user.slice(p.user.indexOf('<<<BEGIN UNTRUSTED-n'), p.user.indexOf('<<<END UNTRUSTED-n'));
+  assert.match(block, /## Linked ticket from Notion[\s\S]*"n": 2,\s*"text": "Error shown on bad password"/);
+  assert.match(block, /"tickedInNotion": true/);
+});
+
+test('ticketForModel: numbered criteria, status and description', () => {
+  const t = ticketForModel({ ...TICKET, ticketStatus: '', text: '', textTruncated: true });
+  assert.equal(t.status, 'unknown');
+  assert.equal(t.description, '(empty)');
+  assert.equal(t.descriptionTruncated, true);
+  assert.deepEqual(t.acceptanceCriteria[2], { n: 3, text: 'Design signs off' });
+});
+
+test('validateCriteria: keeps one valid entry per criterion in range, sorted', () => {
+  const v = validateCriteria([
+    { n: 2, status: 'MET', note: 'x' }, { n: 2, status: 'missing' }, { n: 0, status: 'met' }, { n: 4, status: 'met' },
+    { n: 1, status: 'done' }, { n: '3', status: 'partial', note: 'y'.repeat(400) },
+  ], 3);
+  assert.deepEqual(v.map((c) => [c.n, c.status]), [[2, 'met'], [3, 'partial']]);
+  assert.equal(v[1].note.length, 300);
+  assert.deepEqual(validateCriteria('nope', 3), []);
+});
+
+test('validateReview: ticket output is used only when a ticket was given', () => {
+  const without = validateReview(ticketReview(), { maxFindings: 10 });
+  assert.equal(without.sections.ticket.items.length, 0);
+  assert.deepEqual(without.sections.ticket.criteria, []);
+  const withT = validateReview(ticketReview(), { maxFindings: 10, ticketCriteria: 3 });
+  assert.equal(withT.sections.ticket.items.length, 1);
+  assert.equal(withT.sections.ticket.criteria.length, 2);
+  assert.equal(withT.sections.ticket.assessment, 'Mostly done.');
+});
+
+test('renderMarkdown: full mode shows the ticket line, every criterion with its verdict, and the points', () => {
+  const review = validateReview(ticketReview(), { maxFindings: 10, ticketCriteria: 3 });
+  const md = renderMarkdown({ review, checks: cleanChecks(), diff: diffFixture(), meta, ticket: TICKET, enabled: { ...ON, ticket: true } });
+  assert.match(md, /\*\*Ticket:\*\* \[TASK-142 — Fix login on Safari\]\(https:\/\/www\.notion\.so\/[^)]+\) · Notion status: In progress · 1 of 3 acceptance criteria met \(AI\)/);
+  assert.match(md, /### 6\. Ticket requirements\nMostly done\.\n\n- ✅ \*\*Met\*\* — Login works on Safari\n  src\/b\.ts handles Safari\./);
+  assert.match(md, /- ❌ \*\*Missing\*\* — Error shown on bad password/);
+  assert.match(md, /- ➖ \*\*Not assessed\*\* — Design signs off/);
+  assert.match(md, /- \[ \] 🟠 \*\*Medium\*\* — Show an error on a bad password/);
+  assert.match(md, /\| Notion ticket \|/);
+});
+
+test('renderMarkdown: link mode (public repo) shows no title, criteria text, notes or points from the ticket', () => {
+  const review = validateReview(ticketReview(), { maxFindings: 10, ticketCriteria: 3 });
+  const md = renderMarkdown({ review, checks: cleanChecks(), diff: diffFixture(), meta, ticket: { ...TICKET, details: 'link' } });
+  assert.match(md, /\*\*Ticket:\*\* \[TASK-142\]\(/);
+  assert.match(md, /- ✅ \*\*Met\*\* — criterion 1/);
+  assert.doesNotMatch(md, /Safari|password|Mostly done|In progress/);
+  assert.match(md, /1 AI point\(s\) about the ticket are not shown/);
+  const stored = publicReview(review, { ...TICKET, details: 'link' });
+  assert.deepEqual(stored.sections.ticket, { assessment: '', items: [], criteria: [{ n: 1, status: 'met' }, { n: 2, status: 'missing' }] });
+  assert.equal(publicReview(review, TICKET), review);
+});
+
+test('renderMarkdown: no ticket file means no ticket line, section or row; a missing ticket is one line', () => {
+  const md = renderMarkdown({ review: emptyReview(), checks: cleanChecks(), diff: diffFixture(), meta, enabled: ON });
+  assert.doesNotMatch(md, /Ticket|Notion/);
+  const none = renderMarkdown({ review: emptyReview(), checks: cleanChecks(), diff: diffFixture(), meta, ticket: { status: 'no-ref', reason: 'no ticket found in the PR' } });
+  assert.match(none, /\*\*Ticket:\*\* none linked — no ticket found in the PR/);
+  assert.doesNotMatch(none, /### 6\./);
+});
+
+test('ticketLine: no criteria count before the model ran', () => {
+  assert.doesNotMatch(ticketLine(TICKET), /criteria met/);
+  assert.equal(ticketLine(null), null);
+});
+
+test('renderNothingToReview: still shows the ticket line', () => {
+  const md = renderNothingToReview({ checks: cleanChecks(), diff: diffFixture(), meta, reason: 'docs-only', ticket: TICKET });
+  assert.match(md, /\*\*Ticket:\*\* \[TASK-142/);
+});
+
+test('checkStatuses: the ticket row from the check\'s result file', () => {
+  const s = (data, jobResult = 'success') => checkStatuses(checksFixture({ ticket: { jobResult, data } })).ticket;
+  assert.deepEqual(s({ status: 'found', id: 'TASK-1', criteriaTotal: 2, reason: '' }), { state: 'pass', text: 'TASK-1 found, 2 acceptance criteria' });
+  assert.equal(s({ status: 'no-ref', reason: 'no ticket', criteriaTotal: 0 }).state, 'warn');
+  assert.equal(s({ status: 'no-ref', reason: 'no ticket', criteriaTotal: 0 }, 'failure').state, 'fail');
+  assert.equal(s({ status: 'skipped', reason: 'fork', criteriaTotal: 0 }).state, 'skipped');
+});
+
+test('review CLI: the ticket reaches the model and its verdicts reach the comment', async () => {
+  const reply = JSON.stringify({ choices: [{ message: { content: JSON.stringify(ticketReview()) } }] });
+  const r = await runReviewCli({ diff: DIFF, sarif: SCAN_CLEAN, secretResult: 'success', ticket: TICKET, reply });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.bodies[0], /Linked ticket from Notion/);
+  assert.match(r.bodies[0], /Error shown on bad password/);
+  assert.match(r.md, /- ❌ \*\*Missing\*\* — Error shown on bad password/);
+});
+
+test('review CLI: an unreadable ticket file is a warning and the review goes on', async () => {
+  const r = await runReviewCli({ diff: DIFF, sarif: SCAN_CLEAN, secretResult: 'success', ticket: { status: 'found', details: 'full' } });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.out, /::warning::AI review: could not read the ticket file/);
+  assert.doesNotMatch(r.bodies[0], /Linked ticket/);
 });
 
 for (const { name, fn } of queue) {

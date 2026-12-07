@@ -22,6 +22,14 @@
 # the PR diff plus every other check's output and comments on the
 # PR). Both are continue-on-error, so they can never block a run.
 #
+# Notion ticket (enable_notion_ticket, default off): a notion-ticket job finds
+# the ticket the PR names (ID in the title or branch, or a Notion link in the
+# description), shows its acceptance criteria, and fails only when
+# notion_require_ticket is on and there is none. With the AI review on, the
+# review also reads the ticket and judges each criterion against the diff;
+# its comment then carries the ticket, and the ticket job posts no comment of
+# its own (one comment per PR).
+#
 # Skip unchanged (enable_skip_unchanged, default off): on a pull request that
 # changes only skip-listed files (skip_unchanged_paths: docs, images,
 # licence ...), validate-inputs outputs skip_unchanged=true and lint, unit
@@ -198,9 +206,67 @@ on:
         type: boolean
         required: false
         default: false
+      enable_notion_ticket:
+        description: "Link each PR to its Notion ticket: find the ticket (ID such as TASK-142 in the PR title or branch name, or a Notion link in the description), show its acceptance criteria, and with enable_llm_review have the AI judge each criterion against the diff. Needs notion_database_id and the notion_token secret. Pull requests only. Default false."
+        type: boolean
+        required: false
+        default: false
+      notion_database_id:
+        description: "ID of the Notion ticket database: the 32 hex digits in its URL. Required when enable_notion_ticket is true."
+        type: string
+        required: false
+        default: ''
+      notion_require_ticket:
+        description: "Fail the Notion Ticket check (and CI Result) when a PR names no ticket, names one that is not in the database, or Notion cannot be reached. Default false: those are warnings. Setup problems (bad token, database not shared) always fail."
+        type: boolean
+        required: false
+        default: false
+      notion_id_property:
+        description: "Name of the database's Unique ID property. Empty: the database's only Unique ID property."
+        type: string
+        required: false
+        default: ''
+      notion_id_prefix:
+        description: "Ticket ID prefix (TASK for TASK-142). Empty: the Unique ID property's own prefix. Setting it also lets fork PRs, which get no secrets, be checked for an ID."
+        type: string
+        required: false
+        default: ''
+      notion_status_property:
+        description: "Name of the Status property shown next to the ticket. Empty: the database's only Status property, if any."
+        type: string
+        required: false
+        default: ''
+      notion_criteria_heading:
+        description: "Heading (case ignored, contains-match) whose list items are the acceptance criteria. With no such heading, every to-do item on the ticket counts."
+        type: string
+        required: false
+        default: 'Acceptance criteria'
+      notion_max_criteria:
+        description: "Maximum number of acceptance criteria listed and judged."
+        type: number
+        required: false
+        default: 20
+      notion_max_ticket_kb:
+        description: "Maximum size of the ticket text read (and sent to the AI), in KB."
+        type: number
+        required: false
+        default: 16
+      notion_ticket_details:
+        description: "What of the ticket is shown in PR comments, job summaries and artifacts: full (title, status, criteria), link (ID and link only) or auto (link on a public repo, full otherwise)."
+        type: string
+        required: false
+        default: 'auto'
+      notion_exempt_authors:
+        description: "Comma or newline separated PR authors whose PRs are not checked (bots that never name a ticket)."
+        type: string
+        required: false
+        default: 'dependabot[bot],renovate[bot]'
     secrets:
       ai_token:
         description: "API key for the LLM provider, normally the repo's AI_TOKEN secret. Required only when enable_llm_review is true. Map your AI_TOKEN secret to ai_token in the calling job's secrets block, or use secrets: inherit."
+        required: false
+      notion_token:
+        description: "Notion internal integration secret, normally the repo's NOTION_TOKEN secret. Required only when enable_notion_ticket is true. The ticket database must be shared with that integration."
         required: false
 
 # Default to least privilege; individual jobs narrow further where they can
@@ -262,6 +328,23 @@ jobs:
             echo "::error::enable_coverage requires enable_unit_test to also be true — coverage is parsed from the unit-test run's output."
             exit 1
           fi
+      - name: Check Notion settings
+        if: inputs.enable_notion_ticket
+        shell: bash
+        env:
+          NOTION_DATABASE_ID: ${{ inputs.notion_database_id }}
+          NOTION_TICKET_DETAILS: ${{ inputs.notion_ticket_details }}
+        run: |
+          set -euo pipefail
+          # Caught here so a typo fails in seconds, before any check runs.
+          if [ -z "${NOTION_DATABASE_ID}" ]; then
+            echo "::error::enable_notion_ticket needs notion_database_id: the 32 hex digits in the ticket database's Notion URL."
+            exit 1
+          fi
+          case "${NOTION_TICKET_DETAILS}" in
+            auto|full|link) ;;
+            *) echo "::error::notion_ticket_details must be one of: auto full link (got '${NOTION_TICKET_DETAILS}')."; exit 1 ;;
+          esac
       # Skip unchanged: list the PR's changed files. fetch-depth: 2 is enough,
       # because a pull_request checkout is the PR's merge commit and its first
       # parent is the base branch tip (see .github/actions/changes).
@@ -274,7 +357,7 @@ jobs:
       - name: Changed files
         id: changes
         if: inputs.enable_skip_unchanged && github.event_name == 'pull_request'
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/changes@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/changes@v2.0.0
         with:
           skip_paths: ${{ inputs.skip_unchanged_paths }}
 
@@ -291,14 +374,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v2.0.0
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
           python_version: ${{ inputs.python_version }}
           cache: ${{ inputs.enable_cache }}
       - name: Lint
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/lint@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/lint@v2.0.0
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
@@ -314,14 +397,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v2.0.0
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
           python_version: ${{ inputs.python_version }}
           cache: ${{ inputs.enable_cache }}
       - name: Unit test
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/unit-test@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/unit-test@v2.0.0
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
@@ -337,14 +420,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v2.0.0
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
           python_version: ${{ inputs.python_version }}
           cache: ${{ inputs.enable_cache }}
       - name: Coverage
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/coverage@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/coverage@v2.0.0
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
@@ -363,14 +446,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v2.0.0
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
           python_version: ${{ inputs.python_version }}
           cache: ${{ inputs.enable_cache }}
       - name: Dependency scan
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/dependency-scan@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/dependency-scan@v2.0.0
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
@@ -392,7 +475,7 @@ jobs:
           # and for the pull_request mode to be able to diff base..head.
           fetch-depth: 0
       - name: Secret scan
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/secret-scan@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/secret-scan@v2.0.0
         with:
           working_dir: ${{ inputs.working_dir }}
 
@@ -410,13 +493,40 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: SAST
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/sast@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/sast@v2.0.0
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
           fail_on: ${{ inputs.sast_fail_on }}
           rulesets: ${{ inputs.sast_rulesets }}
           exclude_paths: ${{ inputs.sast_exclude_paths }}
+
+  notion-ticket:
+    name: Notion Ticket
+    if: inputs.enable_notion_ticket
+    needs: validate-inputs
+    runs-on: ${{ inputs.runner_label }}
+    permissions:
+      contents: read
+      pull-requests: write # to post/update the ticket comment; never contents: write
+    steps:
+      # No checkout: it reads only the PR event and Notion.
+      - name: Notion ticket
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/notion-ticket@v2.0.0
+        with:
+          notion_token: ${{ secrets.notion_token }}
+          database_id: ${{ inputs.notion_database_id }}
+          require_ticket: ${{ inputs.notion_require_ticket }}
+          id_property: ${{ inputs.notion_id_property }}
+          id_prefix: ${{ inputs.notion_id_prefix }}
+          status_property: ${{ inputs.notion_status_property }}
+          criteria_heading: ${{ inputs.notion_criteria_heading }}
+          max_criteria: ${{ inputs.notion_max_criteria }}
+          max_ticket_kb: ${{ inputs.notion_max_ticket_kb }}
+          details: ${{ inputs.notion_ticket_details }}
+          exempt_authors: ${{ inputs.notion_exempt_authors }}
+          # With the AI review on, its comment carries the ticket instead.
+          post_comment: ${{ !inputs.enable_llm_review }}
 
   # --- Advisory AI review (two jobs) -------------------------------------
   # Both jobs are continue-on-error: a missing token, a rejected token or a
@@ -437,7 +547,7 @@ jobs:
     steps:
       - name: Preflight
         id: preflight
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/llm-review@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/llm-review@v2.0.0
         with:
           mode: preflight
           language: ${{ inputs.language }}
@@ -451,7 +561,7 @@ jobs:
     # !cancelled() instead of the implicit success(): the review must run when
     # the other checks FAILED, since explaining those failures is the point.
     if: ${{ !cancelled() && inputs.enable_llm_review && needs.llm-preflight.outputs.ready == 'true' }}
-    needs: [validate-inputs, llm-preflight, lint, unit-test, coverage, dependency-scan, secret-scan, sast]
+    needs: [validate-inputs, llm-preflight, lint, unit-test, coverage, dependency-scan, secret-scan, sast, notion-ticket]
     runs-on: ${{ inputs.runner_label }}
     continue-on-error: true
     permissions:
@@ -464,7 +574,7 @@ jobs:
           # Full history so the PR diff (base...head) can be computed.
           fetch-depth: 0
       - name: Review
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/llm-review@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/llm-review@v2.0.0
         with:
           mode: review
           language: ${{ inputs.language }}
@@ -495,6 +605,20 @@ jobs:
           sast_result: ${{ needs.sast.result }}
           coverage_threshold: ${{ inputs.coverage_threshold }}
           skipped_unchanged: ${{ needs.validate-inputs.outputs.skip_unchanged }}
+          # The review reads the ticket itself (its content is never passed
+          # through an artifact) and judges each acceptance criterion.
+          notion_ticket_enabled: ${{ inputs.enable_notion_ticket }}
+          notion_ticket_result: ${{ needs.notion-ticket.result }}
+          notion_token: ${{ secrets.notion_token }}
+          notion_database_id: ${{ inputs.notion_database_id }}
+          notion_id_property: ${{ inputs.notion_id_property }}
+          notion_id_prefix: ${{ inputs.notion_id_prefix }}
+          notion_status_property: ${{ inputs.notion_status_property }}
+          notion_criteria_heading: ${{ inputs.notion_criteria_heading }}
+          notion_max_criteria: ${{ inputs.notion_max_criteria }}
+          notion_max_ticket_kb: ${{ inputs.notion_max_ticket_kb }}
+          notion_ticket_details: ${{ inputs.notion_ticket_details }}
+          notion_exempt_authors: ${{ inputs.notion_exempt_authors }}
 
   # --- One combined result ----------------------------------------------
   # !cancelled() instead of the implicit success(): it must run when checks
@@ -504,14 +628,14 @@ jobs:
   ci-result:
     name: CI Result
     if: ${{ !cancelled() }}
-    needs: [validate-inputs, lint, unit-test, coverage, dependency-scan, secret-scan, sast]
+    needs: [validate-inputs, lint, unit-test, coverage, dependency-scan, secret-scan, sast, notion-ticket]
     runs-on: ${{ inputs.runner_label }}
     permissions:
       contents: read
       pull-requests: write # only used with enable_summary_comment; never contents: write
     steps:
       - name: CI Result
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/ci-result@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/ci-result@v2.0.0
         with:
           validate_result: ${{ needs.validate-inputs.result }}
           lint_enabled: ${{ inputs.enable_lint }}
@@ -526,6 +650,8 @@ jobs:
           secret_scan_result: ${{ needs.secret-scan.result }}
           sast_enabled: ${{ inputs.enable_sast }}
           sast_result: ${{ needs.sast.result }}
+          notion_ticket_enabled: ${{ inputs.enable_notion_ticket }}
+          notion_ticket_result: ${{ needs.notion-ticket.result }}
           coverage_threshold: ${{ inputs.coverage_threshold }}
           # Lint/tests/coverage skipped on a docs-only PR count as not needed.
           skipped_unchanged: ${{ needs.validate-inputs.outputs.skip_unchanged }}

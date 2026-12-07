@@ -16,7 +16,10 @@
 #                    structured review (files the secret scan flagged are
 #                    withheld from the diff, well-known credential formats are
 #                    masked, and no model is called when the secret scan is on
-#                    but left no readable report), and publishes it as one PR comment
+#                    but left no readable report). With the Notion ticket
+#                    check on, it also reads the PR's ticket from Notion and
+#                    has the model judge each acceptance criterion against
+#                    the diff. It publishes the review as one PR comment
 #                    (created once, updated on each push, with a checkbox per
 #                    point) and in the job summary.
 #       The review is ADVISORY: it never changes any other check's result, and
@@ -28,7 +31,9 @@
 #       flutter and unity are accepted; the language is only given to the model
 #       as context. Any other value hard-fails with the supported list.
 # Needs: node (preinstalled on GitHub-hosted runners); the AI token as the
-#       `ai_token` input (pass the AI_TOKEN secret); in review mode a checkout
+#       `ai_token` input (pass the AI_TOKEN secret); with notion_ticket_enabled,
+#       the Notion settings and the `notion_token` input (pass the NOTION_TOKEN
+#       secret); in review mode a checkout
 #       with full history (fetch-depth: 0) so the PR diff can be computed, and
 #       a job token with `pull-requests: write` to post the comment.
 # Exits non-zero (preflight mode) on: an unsupported language/mode, an empty
@@ -40,7 +45,8 @@
 #       makes no model call: the comment says there was nothing to review and
 #       shows the check results only. A comment that cannot be
 #       posted (fork PR, read-only token) is a warning; the review is still in
-#       the job summary.
+#       the job summary. A ticket that cannot be read is a warning: the review
+#       goes on without it.
 name: LLM Review (advisory)
 description: Verifies the AI token, then reviews a PR's diff and its lint, test and coverage results with an LLM.
 
@@ -118,6 +124,54 @@ inputs:
     description: "Result of the SAST job (review mode)."
     required: false
     default: 'skipped'
+  notion_ticket_enabled:
+    description: "'true' when the Notion ticket check is turned on (review mode): the review then reads the PR's ticket and judges its acceptance criteria. Empty or 'false': no ticket."
+    required: false
+    default: 'false'
+  notion_ticket_result:
+    description: "Result of the Notion ticket job (review mode)."
+    required: false
+    default: 'skipped'
+  notion_token:
+    description: "Notion integration secret (pass the NOTION_TOKEN secret). Used only with notion_ticket_enabled."
+    required: false
+    default: ''
+  notion_database_id:
+    description: "Notion ticket database ID. Same meaning as the notion-ticket action's database_id."
+    required: false
+    default: ''
+  notion_id_property:
+    description: "Same as the notion-ticket action's id_property."
+    required: false
+    default: ''
+  notion_id_prefix:
+    description: "Same as the notion-ticket action's id_prefix."
+    required: false
+    default: ''
+  notion_status_property:
+    description: "Same as the notion-ticket action's status_property."
+    required: false
+    default: ''
+  notion_criteria_heading:
+    description: "Same as the notion-ticket action's criteria_heading."
+    required: false
+    default: 'Acceptance criteria'
+  notion_max_criteria:
+    description: "Same as the notion-ticket action's max_criteria."
+    required: false
+    default: '20'
+  notion_max_ticket_kb:
+    description: "Same as the notion-ticket action's max_ticket_kb: how much ticket text the model gets."
+    required: false
+    default: '16'
+  notion_ticket_details:
+    description: "Same as the notion-ticket action's details: 'link' keeps everything taken from the ticket out of the comment, summary and artifact (the model still reads it)."
+    required: false
+    default: 'auto'
+  notion_exempt_authors:
+    description: "Same as the notion-ticket action's exempt_authors."
+    required: false
+    default: 'dependabot[bot],renovate[bot]'
   lint_result:
     description: "Result of the lint job: success, failure, cancelled or skipped (review mode)."
     required: false
@@ -327,6 +381,42 @@ runs:
         name: sast-results
         path: ${{ runner.temp }}/llm-review/sast
 
+    - name: Download the Notion ticket result
+      # Status, ticket ID and URL only, for the table row.
+      if: inputs.mode == 'review' && inputs.notion_ticket_result != 'skipped'
+      continue-on-error: true
+      uses: actions/download-artifact@3e5f45b2cfb9172054b4087a40e8e0b5a5461e7c # v8.0.1
+      with:
+        name: notion-ticket-result
+        path: ${{ runner.temp }}/llm-review/ticket-result
+
+    - name: Read the Notion ticket
+      # The ticket's content is read here, inside this job, rather than handed
+      # over as an artifact: on a public repo anyone could download that.
+      # Exits 0 on every Notion problem (the review is advisory; it is a
+      # warning). continue-on-error covers the rest (a bad setting): the
+      # review then runs without the ticket and says so.
+      if: inputs.mode == 'review' && inputs.notion_ticket_enabled == 'true'
+      continue-on-error: true
+      shell: bash
+      env:
+        NOTION_TOKEN: ${{ inputs.notion_token }}
+        NOTION_DATABASE_ID: ${{ inputs.notion_database_id }}
+        NOTION_ID_PROPERTY: ${{ inputs.notion_id_property }}
+        NOTION_ID_PREFIX: ${{ inputs.notion_id_prefix }}
+        NOTION_STATUS_PROPERTY: ${{ inputs.notion_status_property }}
+        NOTION_CRITERIA_HEADING: ${{ inputs.notion_criteria_heading }}
+        NOTION_MAX_CRITERIA: ${{ inputs.notion_max_criteria }}
+        NOTION_MAX_TICKET_KB: ${{ inputs.notion_max_ticket_kb }}
+        NOTION_TICKET_DETAILS: ${{ inputs.notion_ticket_details }}
+        NOTION_EXEMPT_AUTHORS: ${{ inputs.notion_exempt_authors }}
+        TICKET_FILE: ${{ runner.temp }}/llm-review/ticket/ticket.json
+      run: |
+        set -euo pipefail
+        # The PR title, branch and description come from $GITHUB_EVENT_PATH
+        # inside the script, never through this shell.
+        node "${GITHUB_ACTION_PATH}/../../../scripts/notion-ticket.mjs" fetch
+
     - name: Review with the LLM
       if: inputs.mode == 'review'
       shell: bash
@@ -362,6 +452,11 @@ runs:
         SECRETS_DIR: ${{ runner.temp }}/llm-review/secrets
         SAST_RESULT: ${{ inputs.sast_result }}
         SAST_DIR: ${{ runner.temp }}/llm-review/sast
+        NOTION_TICKET_ENABLED: ${{ inputs.notion_ticket_enabled }}
+        NOTION_TICKET_RESULT: ${{ inputs.notion_ticket_result }}
+        NOTION_TICKET_DIR: ${{ runner.temp }}/llm-review/ticket-result
+        # Set only when the ticket check is on; the script reads no ticket otherwise.
+        TICKET_FILE: ${{ inputs.notion_ticket_enabled == 'true' && format('{0}/llm-review/ticket/ticket.json', runner.temp) || '' }}
         HEAD_SHA: ${{ github.event.pull_request.head.sha }}
         SKIPPED_UNCHANGED: ${{ inputs.skipped_unchanged }}
       run: |
