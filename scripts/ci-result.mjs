@@ -20,7 +20,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
-  CHECK_KEYS, CHECK_TITLES, cell, checkStatuses, gate, isUnneeded, loadChecks, row, upsertComment,
+  CHECK_KEYS, CHECK_TITLES, ENV_PREFIX, cell, checkStatuses, gate, isUnneeded, loadChecks, row, upsertComment,
 } from './check-results.mjs';
 
 // row() lives in check-results.mjs (the AI review words its table the same
@@ -76,9 +76,6 @@ const fail = (message) => {
   console.error(`::error::${message}`);
   process.exit(1);
 };
-
-// The env var prefix each check's settings arrive under.
-const ENV_PREFIX = { lint: 'LINT', tests: 'UNIT_TEST', coverage: 'COVERAGE', dependencies: 'DEPENDENCY_SCAN', secrets: 'SECRET_SCAN' };
 
 function boolEnv(name) {
   const v = process.env[name];

@@ -21,6 +21,7 @@ import {
   sanitize,
   summarizeDependencies,
   summarizeSecrets,
+  summarizeSast,
   checkStatuses,
   verdict,
   renderMarkdown,
@@ -431,6 +432,58 @@ test('renderMarkdown: security items link to files the secret scan reported', ()
   const review = validateReview(good({ security: { assessment: 'A credential is committed.', items: [{ severity: 'high', file: 'src/ci_fixture/settings.py', line: 7, title: 'AWS key committed', fix: 'Remove and rotate.' }] } }), { maxFindings: 10 });
   const md = renderMarkdown({ review, checks, diff: diffFixture(), meta });
   assert.match(md, /- \[ \] 🔴 \*\*High\*\* · \[`src\/ci_fixture\/settings\.py:7`\]/);
+});
+
+const SAST_FINDINGS = JSON.stringify({
+  total: 2,
+  counts: { ERROR: 1, WARNING: 1, INFO: 0 },
+  findings: [
+    { severity: 'ERROR', rule: 'python.lang.security.audit.subprocess-shell-true.subprocess-shell-true', file: 'src/ci_fixture/settings.py', line: 5 },
+    { severity: 'WARNING', rule: 'python.lang.security.insecure-hash-algorithms-md5.insecure-hash-algorithm-md5', file: 'src/ci_fixture/settings.py', line: 8 },
+  ],
+});
+
+test('checkStatuses: SAST gets its own row, and findings below the blocking level only warn', () => {
+  const failed = checkStatuses(checksFixture({ sast: { jobResult: 'failure', data: summarizeSast(SAST_FINDINGS) } }));
+  assert.equal(failed.sast.state, 'fail');
+  assert.match(failed.sast.text, /2 finding\(s\): 1 error, 1 warning/);
+  const below = checkStatuses(checksFixture({ sast: { jobResult: 'success', data: summarizeSast(SAST_FINDINGS) } }));
+  assert.equal(below.sast.state, 'warn');
+  assert.equal(checkStatuses(checksFixture()).sast.state, 'skipped');
+});
+
+test('renderMarkdown: a failed SAST scan with no AI points is explained in the security section and the verdict', () => {
+  const checks = cleanChecks();
+  checks.sast = { jobResult: 'failure', data: summarizeSast(SAST_FINDINGS) };
+  const review = validateReview(good({ lint: { assessment: '', items: [] } }), { maxFindings: 10 });
+  const md = renderMarkdown({ review, checks, diff: diffFixture(), meta, enabled: { ...ON, sast: true } });
+  assert.match(md, /\| SAST \| ❌ \| 2 finding\(s\): 1 error, 1 warning \|/);
+  assert.match(md, /### 4\. Security \(dependencies, secrets and code scan\)[\s\S]*❌ SAST failed, but the AI listed no points/);
+  assert.match(md, /Verdict: ❌ Needs changes/);
+});
+
+test('renderMarkdown: SAST off reads "turned off" and never counts against the verdict', () => {
+  const md = renderMarkdown({ review: emptyReview(), checks: cleanChecks(), diff: diffFixture(), meta, enabled: ON });
+  assert.match(md, /\| SAST \| ➖ \| turned off \|/);
+  assert.doesNotMatch(md, /Needs changes/);
+});
+
+test('renderMarkdown: security items link to files the SAST scan reported', () => {
+  const checks = cleanChecks();
+  checks.sast = { jobResult: 'failure', data: summarizeSast(SAST_FINDINGS) };
+  const review = validateReview(good({ security: { assessment: 'A shell call.', items: [{ severity: 'high', file: 'src/ci_fixture/settings.py', line: 5, title: 'shell=True', fix: 'Pass a list.' }] } }), { maxFindings: 10 });
+  const md = renderMarkdown({ review, checks, diff: diffFixture(), meta });
+  assert.match(md, /- \[ \] 🔴 \*\*High\*\* · \[`src\/ci_fixture\/settings\.py:5`\]/);
+});
+
+test('buildPrompt: SAST findings are explained from rule names, with the scanner\'s severity mapping', () => {
+  const diff = prepareDiff(DIFF, { excludeGlobs: [], maxBytes: 100000 });
+  const p = buildPrompt({ language: 'python', checks: { sast: { jobResult: 'failure', ...summarizeSast(SAST_FINDINGS) } }, diff, maxFindings: 5, nonce: 'n' });
+  assert.match(p.system, /one item per\s+SAST finding/);
+  assert.match(p.system, /ERROR -> high, WARNING -> medium, INFO -> low/);
+  // Only rule, severity, file and line go to the model: no Semgrep message.
+  assert.match(p.user, /subprocess-shell-true/);
+  assert.doesNotMatch(p.user, /"message"/);
 });
 
 test('buildPrompt: rules for concerns-as-items, credentials labelled fake, scanner severities, no secret values', () => {

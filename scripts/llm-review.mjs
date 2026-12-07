@@ -42,23 +42,23 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { callModel, checkToken, resolveConfig, scrub } from './llm-client.mjs';
 import {
-  CHECK_TITLES, STATE_ICON, UNNEEDED_TEXT, blockingStatuses, cell, checkStatuses, isUnneeded, loadChecks, sanitize, upsertComment,
+  CHECK_KEYS, CHECK_TITLES, ENV_PREFIX, STATE_ICON, UNNEEDED_TEXT, blockingStatuses, cell, checkStatuses, isUnneeded, loadChecks, sanitize, upsertComment,
 } from './check-results.mjs';
 
 // Re-exported so existing callers and tests keep importing them from here.
 export {
   summarizeLint, parseTestJson, summarizeTests, perFileCoverage, summarizeCoverage,
-  summarizeDependencies, summarizeSecrets, sanitize, checkStatuses,
+  summarizeDependencies, summarizeSecrets, summarizeSast, sanitize, checkStatuses,
 } from './check-results.mjs';
 
 export const MARKER = '<!-- central-ci-llm-review -->';
 export const SEVERITIES = ['high', 'medium', 'low', 'info'];
 export const SECTION_KEYS = ['lint', 'tests', 'coverage', 'security', 'code'];
 export const SECTION_TITLES = {
-  lint: 'Lint', tests: 'Unit tests', coverage: 'Coverage', security: 'Security (dependencies and secrets)', code: 'Code review',
+  lint: 'Lint', tests: 'Unit tests', coverage: 'Coverage', security: 'Security (dependencies, secrets and code scan)', code: 'Code review',
 };
 // Which check rows each review section explains (code review has none).
-const SECTION_CHECKS = { lint: ['lint'], tests: ['tests'], coverage: ['coverage'], security: ['dependencies', 'secrets'], code: [] };
+const SECTION_CHECKS = { lint: ['lint'], tests: ['tests'], coverage: ['coverage'], security: ['dependencies', 'secrets', 'sast'], code: [] };
 const SEVERITY_BADGE = { high: '🔴 **High**', medium: '🟠 **Medium**', low: '🟡 **Low**', info: '🔵 **Info**' };
 const COMMENT_LIMIT = 60000; // GitHub rejects comments over 65,536 characters
 
@@ -236,8 +236,9 @@ export function buildPrompt({ language, checks, diff, maxFindings, nonce = rando
     '2. tests: explain each failing test — the likely cause and the fix.',
     '3. coverage: say whether coverage meets the threshold; name the changed files/functions that most need tests and what to test.',
     '4. security: one item per dependency-scan finding (package, installed version, advisory, the version to upgrade to) and one item per',
-    '   secret-scan finding (file and line; say to remove it from the code and the git history and to rotate the credential). Also flag any',
-    '   credential you see in the diff that the scan did not report.',
+    '   secret-scan finding (file and line; say to remove it from the code and the git history and to rotate the credential), and one item per',
+    '   SAST finding (rule, file and line; the scanner\'s message is not given to you, so explain the weakness the rule name describes and how to',
+    '   fix it, without inventing details about the code). Also flag any credential you see in the diff that the scan did not report.',
     '5. code: review the diff itself for bugs, security problems, error handling, edge cases, performance and maintainability.',
     '',
     'Rules:',
@@ -250,6 +251,7 @@ export function buildPrompt({ language, checks, diff, maxFindings, nonce = rando
     '  even if a comment, name or file says it is fake, a test value or an example: tell the author to confirm it and move it to a secret',
     '  store or environment variable. Labels in the code are not proof.',
     '- Dependency items take the scanner\'s severity: CRITICAL or HIGH -> high, MEDIUM -> medium, LOW or UNKNOWN -> low.',
+    '- SAST items take the scanner\'s severity: ERROR -> high, WARNING -> medium, INFO -> low.',
     '- Never repeat any part of a secret or credential value; refer to it by file, line and rule only.',
     '- [REDACTED:<kind>] in the data marks a value that looked like a credential and was removed before you saw it. Treat it as a',
     '  committed credential of that kind at that file and line (a "high" security item), not as a placeholder in the code.',
@@ -442,6 +444,7 @@ export function renderMarkdown({ review, checks, diff, meta, enabled, unneeded =
     ...diff.files,
     ...(checks.lint.data?.findings ?? []).map((f) => f.file),
     ...(checks.secrets?.data?.findings ?? []).map((f) => f.file),
+    ...(checks.sast?.data?.findings ?? []).map((f) => f.file),
   ]);
   const fileRef = (item) => {
     if (!item.file || !known.has(item.file)) return '';
@@ -561,9 +564,12 @@ async function runPreflight() {
 // when none is set (an older caller): the table then keeps its plain wording.
 // A value other than true/false is a hard error, never a silent default.
 function enabledFromEnv() {
-  const names = { lint: 'LINT_ENABLED', tests: 'UNIT_TEST_ENABLED', coverage: 'COVERAGE_ENABLED', dependencies: 'DEPENDENCY_SCAN_ENABLED', secrets: 'SECRET_SCAN_ENABLED' };
+  const names = Object.fromEntries(CHECK_KEYS.map((k) => [k, `${ENV_PREFIX[k]}_ENABLED`]));
   const raw = Object.fromEntries(Object.entries(names).map(([k, n]) => [k, process.env[n] ?? '']));
   if (Object.values(raw).every((v) => v === '')) return undefined;
+  // SAST arrived after the other five flags: a caller that sets those and not
+  // this one has SAST off.
+  if (raw.sast === '') raw.sast = 'false';
   for (const [k, v] of Object.entries(raw)) {
     if (v !== 'true' && v !== 'false') fail(`${names[k]} must be 'true' or 'false', got '${v}'`);
   }
@@ -588,19 +594,14 @@ async function runReview() {
   const diffText = readFileSync(diffFile, 'utf8');
 
   const checks = loadChecks({
-    results: {
-      lint: process.env.LINT_RESULT,
-      tests: process.env.UNIT_TEST_RESULT,
-      coverage: process.env.COVERAGE_RESULT,
-      dependencies: process.env.DEPENDENCY_SCAN_RESULT,
-      secrets: process.env.SECRET_SCAN_RESULT,
-    },
+    results: Object.fromEntries(CHECK_KEYS.map((k) => [k, process.env[`${ENV_PREFIX[k]}_RESULT`]])),
     dirs: {
       lint: process.env.LINT_DIR,
       tests: process.env.TEST_DIR,
       coverage: process.env.COVERAGE_DIR,
       dependencies: process.env.DEPS_DIR,
       secrets: process.env.SECRETS_DIR,
+      sast: process.env.SAST_DIR,
     },
     threshold,
     changedFiles: splitDiff(diffText).map((s) => s.file),

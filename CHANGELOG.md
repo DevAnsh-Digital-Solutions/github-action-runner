@@ -6,6 +6,91 @@ tag `v1` points at the latest `v1.x.y` (see
 
 ---
 
+## Unreleased — SAST (Semgrep Community Edition)
+
+The next release will be `v1.5.0`. It is additive and **off by default**: four
+new inputs, no new permissions, and nothing changes for `@v1` repos until they
+opt in. Not released; validated on python-private as `v1.5.0-rc.2` (see
+*Validation status* below).
+
+- **`enable_sast`** (default `false`) runs Semgrep CE on the source. It needs no
+  installed dependencies, so the job has no Setup step. Languages: `js`
+  (`p/javascript`, `p/nodejs`), `ts` (`p/typescript`, `p/nodejs`) and `python`
+  (`p/python`); `flutter` and `unity` hard-fail as not yet implemented.
+- **Blocking level.** `docs/CHECK-POLICY.md` says SAST blocks on CRITICAL.
+  Semgrep rates findings ERROR, WARNING or INFO, so CRITICAL is its top level,
+  ERROR. **`sast_fail_on`** (default `ERROR`) sets the lowest level that fails
+  the check; WARNING and INFO are shown and never block unless it is lowered.
+- **`sast_rulesets`** replaces the per-language defaults (registry ids or rule
+  files/folders in the repo; URLs and `auto` are refused). **`sast_exclude_paths`**
+  adds exclusions to Semgrep's own defaults.
+- **Where the branch scope lives.** The central workflow stays branch-agnostic:
+  PRs into `main` / `release/*` and the nightly run are an expression and a
+  `schedule:` job in the consumer's `ci.yml` (README Scenario 9).
+- **Output.** A findings table (severity, rule with link, CWE, location,
+  message) in the job summary and in the log of the failing step, up to 15
+  annotations, SARIF to code scanning and the `sast-sarif` artifact, and a
+  `sast-results` artifact (severity, rule, file, line only) read by CI Result
+  and the AI review. Semgrep's embedded source lines are removed from the
+  stored SARIF, because a flagged line could hold a credential.
+- **CI Result** gets a SAST row and counts SAST among the blocking checks when
+  it is on. SAST is never "not needed" on a docs-only PR. The AI review's table
+  gets the same row, its security section covers SAST findings (rule, severity,
+  file and line, never Semgrep's message), and the section is now titled
+  *Security (dependencies, secrets and code scan)*.
+- **Install.** Semgrep comes from `.github/actions/sast/requirements.lock`: one
+  exact version with a SHA-256 for it and every dependency
+  (`pip install --require-hashes --only-binary=:all:`). No account, token or
+  usage data goes to Semgrep (metrics and the version check are off). The rules
+  themselves are downloaded from semgrep.dev on every run.
+- **A scan that did not run is not a pass.** Semgrep exiting non-zero (exit 7
+  for a ruleset it cannot download, which still writes a report file), a
+  missing report, or **0 files scanned** fails the check and says it is an
+  infrastructure or configuration problem rather than a finding.
+- **Every consumer sees one new row.** Existing `@v1` repos get a *SAST ➖
+  turned off* row in the CI Result and AI review tables.
+
+**At release:** set the internal `uses:` refs in `central-ci.yml` to the new
+tag (the new `sast` action does not exist at `v1.4.1`), add `enable_sast` to
+the starter templates once `v1` knows the input, and update the README's
+version table and roadmap.
+
+**Validation status**
+- Done: unit tests (`tests/test_parse-semgrep-results.mjs`, plus SAST cases in
+  `test_ci-result.mjs` and `test_llm-review.mjs`); the action's `run:` steps
+  executed end to end on Linux (WSL) against a small fixture with the pinned
+  Semgrep 1.188.0, installed from the lock file with `--require-hashes`, for the
+  blocking-findings, advisory-only, `fail_on: WARNING`, missing-ruleset
+  (exit 7), 0-files, unsupported-language and URL-ruleset cases. The parser was
+  written against that real JSON and SARIF output.
+- Done: `actionlint` (workflows, templates, consumer `ci.yml`) and `shellcheck`
+  (all 49 composite-action steps and the helper scripts) clean locally.
+- Done, on GitHub Actions with `v1.5.0-rc.2`, python-private (the PR-comment
+  evidence is from screenshots):
+  - **#27 `v1.5.0-test/sast-green`** (md5, WARNING only): all 11 checks passed.
+    The AI review's security section listed the md5 finding (Medium) at
+    `src/ci_fixture/hashing.py:6`.
+  - **#28 `v1.5.0-test/sast-fail`** (`subprocess` with `shell=True`, ERROR):
+    `CI / Checks / SAST` failed and so did `CI / Checks / CI Result`; the
+    other checks passed. The AI review table showed *SAST ❌ 1 finding(s): 1
+    error*, and its security section listed the finding (High) at
+    `src/ci_fixture/shell.py:6`.
+- Done, on the #28 run page: the SAST job summary shows the counts and the
+  findings table (rule link, CWE-78, `shell.py:6`, message); an annotation
+  `SAST ERROR: subprocess-shell-true` at `src/ci_fixture/shell.py#L6`; the
+  `sast-sarif` (26.2 KB) and `sast-results` (304 B) artifacts are uploaded. The
+  SARIF upload to code scanning was refused with "Advanced Security must be
+  enabled for this repository", the same as for lint, dependency scan and
+  secret scan on this repo; it is `continue-on-error`, so it does not change
+  the result, and the table, annotation and artifacts are the parts that work
+  without the license.
+- Done: the runner repo's own self-check on PR #14 (`actionlint`, `shellcheck`,
+  unit tests) is green.
+- **Not done:** a run on a TypeScript consumer, and a run on a repo that has
+  Code Security enabled (to see the SARIF alerts appear).
+
+---
+
 ## v1.4.1 — 2026-12-04
 
 Released from `v1.4.1-rc.1` with no code changes; only the internal refs

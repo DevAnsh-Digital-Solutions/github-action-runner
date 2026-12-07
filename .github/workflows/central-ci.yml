@@ -102,6 +102,26 @@ on:
         type: boolean
         required: false
         default: true
+      enable_sast:
+        description: "Run the SAST check (Semgrep Community Edition): static analysis of the source. Blocks on findings at or above sast_fail_on (default ERROR, which docs/CHECK-POLICY.md calls CRITICAL); lower findings are shown and never block. Default false: the policy scopes it to PRs targeting main or release/* plus a nightly run, and which branches get it is the caller's choice (see the templates), so this workflow stays branch-agnostic."
+        type: boolean
+        required: false
+        default: false
+      sast_fail_on:
+        description: "Lowest Semgrep severity that fails the SAST check: ERROR, WARNING or INFO. Used only when enable_sast is true."
+        type: string
+        required: false
+        default: 'ERROR'
+      sast_rulesets:
+        description: "Comma or whitespace separated Semgrep rulesets (registry ids such as p/python, or rule files/folders under working_dir). Empty uses the language's defaults (js: p/javascript p/nodejs; ts: p/typescript p/nodejs; python: p/python). Used only when enable_sast is true."
+        type: string
+        required: false
+        default: ''
+      sast_exclude_paths:
+        description: "Comma or newline separated globs of paths SAST should not scan, on top of Semgrep's own defaults (node_modules, test folders, minified files, .gitignore, .semgrepignore). Used only when enable_sast is true."
+        type: string
+        required: false
+        default: ''
       coverage_threshold:
         description: "Minimum required 'lines' coverage percentage, when enable_coverage is true."
         type: number
@@ -254,7 +274,7 @@ jobs:
       - name: Changed files
         id: changes
         if: inputs.enable_skip_unchanged && github.event_name == 'pull_request'
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/changes@v1.4.1
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/changes@v1.5.0-rc.2
         with:
           skip_paths: ${{ inputs.skip_unchanged_paths }}
 
@@ -271,14 +291,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.4.1
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.5.0-rc.2
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
           python_version: ${{ inputs.python_version }}
           cache: ${{ inputs.enable_cache }}
       - name: Lint
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/lint@v1.4.1
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/lint@v1.5.0-rc.2
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
@@ -294,14 +314,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.4.1
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.5.0-rc.2
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
           python_version: ${{ inputs.python_version }}
           cache: ${{ inputs.enable_cache }}
       - name: Unit test
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/unit-test@v1.4.1
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/unit-test@v1.5.0-rc.2
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
@@ -317,14 +337,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.4.1
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.5.0-rc.2
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
           python_version: ${{ inputs.python_version }}
           cache: ${{ inputs.enable_cache }}
       - name: Coverage
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/coverage@v1.4.1
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/coverage@v1.5.0-rc.2
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
@@ -343,14 +363,14 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.4.1
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.5.0-rc.2
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
           python_version: ${{ inputs.python_version }}
           cache: ${{ inputs.enable_cache }}
       - name: Dependency scan
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/dependency-scan@v1.4.1
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/dependency-scan@v1.5.0-rc.2
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
@@ -372,9 +392,31 @@ jobs:
           # and for the pull_request mode to be able to diff base..head.
           fetch-depth: 0
       - name: Secret scan
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/secret-scan@v1.4.1
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/secret-scan@v1.5.0-rc.2
         with:
           working_dir: ${{ inputs.working_dir }}
+
+  sast:
+    name: SAST
+    if: inputs.enable_sast
+    needs: validate-inputs
+    runs-on: ${{ inputs.runner_label }}
+    permissions:
+      contents: read
+      actions: read # required by github/codeql-action/upload-sarif on private repos; see github/codeql-action#2117
+      security-events: write # required by github/codeql-action/upload-sarif
+    steps:
+      # No Setup step: Semgrep reads the source and needs no installed dependencies.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: SAST
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/sast@v1.5.0-rc.2
+        with:
+          language: ${{ inputs.language }}
+          working_dir: ${{ inputs.working_dir }}
+          fail_on: ${{ inputs.sast_fail_on }}
+          rulesets: ${{ inputs.sast_rulesets }}
+          exclude_paths: ${{ inputs.sast_exclude_paths }}
 
   # --- Advisory AI review (two jobs) -------------------------------------
   # Both jobs are continue-on-error: a missing token, a rejected token or a
@@ -395,7 +437,7 @@ jobs:
     steps:
       - name: Preflight
         id: preflight
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/llm-review@v1.4.1
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/llm-review@v1.5.0-rc.2
         with:
           mode: preflight
           language: ${{ inputs.language }}
@@ -409,7 +451,7 @@ jobs:
     # !cancelled() instead of the implicit success(): the review must run when
     # the other checks FAILED, since explaining those failures is the point.
     if: ${{ !cancelled() && inputs.enable_llm_review && needs.llm-preflight.outputs.ready == 'true' }}
-    needs: [validate-inputs, llm-preflight, lint, unit-test, coverage, dependency-scan, secret-scan]
+    needs: [validate-inputs, llm-preflight, lint, unit-test, coverage, dependency-scan, secret-scan, sast]
     runs-on: ${{ inputs.runner_label }}
     continue-on-error: true
     permissions:
@@ -422,7 +464,7 @@ jobs:
           # Full history so the PR diff (base...head) can be computed.
           fetch-depth: 0
       - name: Review
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/llm-review@v1.4.1
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/llm-review@v1.5.0-rc.2
         with:
           mode: review
           language: ${{ inputs.language }}
@@ -444,11 +486,13 @@ jobs:
           coverage_enabled: ${{ inputs.enable_coverage }}
           dependency_scan_enabled: ${{ inputs.enable_dependency_scan }}
           secret_scan_enabled: ${{ inputs.enable_secret_scan }}
+          sast_enabled: ${{ inputs.enable_sast }}
           lint_result: ${{ needs.lint.result }}
           unit_test_result: ${{ needs.unit-test.result }}
           coverage_result: ${{ needs.coverage.result }}
           dependency_scan_result: ${{ needs.dependency-scan.result }}
           secret_scan_result: ${{ needs.secret-scan.result }}
+          sast_result: ${{ needs.sast.result }}
           coverage_threshold: ${{ inputs.coverage_threshold }}
           skipped_unchanged: ${{ needs.validate-inputs.outputs.skip_unchanged }}
 
@@ -460,14 +504,14 @@ jobs:
   ci-result:
     name: CI Result
     if: ${{ !cancelled() }}
-    needs: [validate-inputs, lint, unit-test, coverage, dependency-scan, secret-scan]
+    needs: [validate-inputs, lint, unit-test, coverage, dependency-scan, secret-scan, sast]
     runs-on: ${{ inputs.runner_label }}
     permissions:
       contents: read
       pull-requests: write # only used with enable_summary_comment; never contents: write
     steps:
       - name: CI Result
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/ci-result@v1.4.1
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/ci-result@v1.5.0-rc.2
         with:
           validate_result: ${{ needs.validate-inputs.result }}
           lint_enabled: ${{ inputs.enable_lint }}
@@ -480,6 +524,8 @@ jobs:
           dependency_scan_result: ${{ needs.dependency-scan.result }}
           secret_scan_enabled: ${{ inputs.enable_secret_scan }}
           secret_scan_result: ${{ needs.secret-scan.result }}
+          sast_enabled: ${{ inputs.enable_sast }}
+          sast_result: ${{ needs.sast.result }}
           coverage_threshold: ${{ inputs.coverage_threshold }}
           # Lint/tests/coverage skipped on a docs-only PR count as not needed.
           skipped_unchanged: ${{ needs.validate-inputs.outputs.skip_unchanged }}

@@ -146,6 +146,7 @@ function runCli(env) {
     COVERAGE_ENABLED: 'true', COVERAGE_RESULT: 'success',
     DEPENDENCY_SCAN_ENABLED: 'true', DEPENDENCY_SCAN_RESULT: 'success',
     SECRET_SCAN_ENABLED: 'true', SECRET_SCAN_RESULT: 'success',
+    SAST_ENABLED: 'false', SAST_RESULT: 'skipped',
   };
   const r = spawnSync(process.execPath, [SCRIPT, 'render'], { env: { ...base, ...env(dir) }, encoding: 'utf8' });
   return { ...r, dir, output: readFileSync(outFile, 'utf8') };
@@ -225,6 +226,100 @@ test('CLI render: a bad SKIPPED_UNCHANGED is a hard error', () => {
   const r = runCli(() => ({ SKIPPED_UNCHANGED: 'yes' }));
   assert.equal(r.status, 1);
   assert.match(r.stderr, /SKIPPED_UNCHANGED must be/);
+});
+
+// --- SAST (enable_sast) ---
+
+// The five checks above plus SAST, with the given SAST job result.
+const withSast = (sastResult, over = {}) => allOn('success', { sast: { enabled: true, result: sastResult }, ...over });
+const sastFile = JSON.stringify({
+  total: 3,
+  counts: { ERROR: 1, WARNING: 1, INFO: 1 },
+  findings: [
+    { severity: 'ERROR', rule: 'python.lang.security.audit.subprocess-shell-true.subprocess-shell-true', file: 'app.py', line: 5 },
+    { severity: 'WARNING', rule: 'python.lang.security.insecure-hash-algorithms-md5.insecure-hash-algorithm-md5', file: 'app.py', line: 8 },
+    { severity: 'INFO', rule: 'x.y', file: 'b.py', line: null },
+  ],
+});
+
+test('gate: a failed SAST job blocks and is named', () => {
+  const g = gate({ validate: 'success', checks: withSast('failure') });
+  assert.equal(g.passed, false);
+  assert.deepEqual(g.problems.map((p) => p.check), ['sast']);
+});
+
+test('gate: SAST that passed with advisory findings does not block', () => {
+  assert.equal(gate({ validate: 'success', checks: withSast('success') }).passed, true);
+});
+
+test('gate: SAST is never "not needed" on a docs-only PR', () => {
+  const g = gate({ validate: 'success', checks: withSast('skipped', { lint: { enabled: true, result: 'skipped' }, tests: { enabled: true, result: 'skipped' }, coverage: { enabled: true, result: 'skipped' } }), unneeded: true });
+  assert.deepEqual(g.problems.map((p) => p.check), ['sast']);
+});
+
+test('gate: SAST turned off is ignored', () => {
+  assert.equal(gate({ validate: 'success', checks: withSast('skipped', { sast: { enabled: false, result: 'skipped' } }) }).passed, true);
+});
+
+test('renderResult: SAST off shows a turned-off row, on counts it among the blocking checks', () => {
+  const off = renderResult({ validate: 'success', checks: allOn(), data: noData(allOn()) });
+  assert.match(off.markdown, /\| SAST \| ➖ \| turned off \|/);
+  assert.match(off.markdown, /all 5 blocking check/);
+  const on = renderResult({ validate: 'success', checks: withSast('success'), data: noData(withSast('success')) });
+  assert.match(on.markdown, /all 6 blocking check/);
+});
+
+test('CLI render: SAST findings below the blocking level show as ⚠️ and still pass', () => {
+  const r = runCli((dir) => {
+    const sastDir = join(dir, 'sast');
+    mkdirSync(sastDir);
+    writeFileSync(join(sastDir, 'sast-findings.json'), sastFile);
+    return { SAST_ENABLED: 'true', SAST_RESULT: 'success', SAST_DIR: sastDir };
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.output, /passed=true/);
+  const md = readFileSync(join(r.dir, 'out', 'ci-result.md'), 'utf8');
+  assert.match(md, /\| SAST \| ⚠️ \| 3 finding\(s\): 1 error, 1 warning, 1 info \|/);
+  // Rule names, messages and code never appear in the table.
+  assert.doesNotMatch(md, /subprocess/);
+});
+
+test('CLI render: a failed SAST job blocks and keeps the finding counts', () => {
+  const r = runCli((dir) => {
+    const sastDir = join(dir, 'sast');
+    mkdirSync(sastDir);
+    writeFileSync(join(sastDir, 'sast-findings.json'), sastFile);
+    return { SAST_ENABLED: 'true', SAST_RESULT: 'failure', SAST_DIR: sastDir };
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.output, /passed=false/);
+  assert.match(r.stdout, /::error::SAST: failed/);
+  assert.match(readFileSync(join(r.dir, 'out', 'ci-result.md'), 'utf8'), /\| SAST \| ❌ \| 3 finding\(s\): 1 error/);
+});
+
+test('CLI render: SAST on but no output file says so and does not flip a passing job', () => {
+  const r = runCli(() => ({ SAST_ENABLED: 'true', SAST_RESULT: 'success', SAST_DIR: '/nonexistent' }));
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.output, /passed=true/);
+  assert.match(readFileSync(join(r.dir, 'out', 'ci-result.md'), 'utf8'), /\| SAST \| ⚠️ \| no output available/);
+});
+
+test('CLI render: a garbled SAST file is a warning, not a result', () => {
+  const r = runCli((dir) => {
+    const sastDir = join(dir, 'sast');
+    mkdirSync(sastDir);
+    writeFileSync(join(sastDir, 'sast-findings.json'), '{"nope":true}');
+    return { SAST_ENABLED: 'true', SAST_RESULT: 'success', SAST_DIR: sastDir };
+  });
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.stdout, /::warning::sast: could not parse sast-findings.json/);
+  assert.match(r.output, /passed=true/);
+});
+
+test('CLI render: a bad SAST_ENABLED is a hard error', () => {
+  const r = runCli(() => ({ SAST_ENABLED: 'maybe' }));
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /SAST_ENABLED must be 'true' or 'false'/);
 });
 
 // --- comment marker ---
