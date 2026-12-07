@@ -75,11 +75,19 @@ version table and roadmap.
     other checks passed. The AI review table showed *SAST ❌ 1 finding(s): 1
     error*, and its security section listed the finding (High) at
     `src/ci_fixture/shell.py:6`.
-- **Not confirmed yet:** whether the SARIF upload step succeeded or was
-  skipped for lack of a Code Security license; the job summary table and the
-  inline annotations on the failing PR; the `sast-sarif` and `sast-results`
-  artifacts; a run on a TypeScript consumer; the runner repo's own self-check on
-  the PR.
+- Done, on the #28 run page: the SAST job summary shows the counts and the
+  findings table (rule link, CWE-78, `shell.py:6`, message); an annotation
+  `SAST ERROR: subprocess-shell-true` at `src/ci_fixture/shell.py#L6`; the
+  `sast-sarif` (26.2 KB) and `sast-results` (304 B) artifacts are uploaded. The
+  SARIF upload to code scanning was refused with "Advanced Security must be
+  enabled for this repository", the same as for lint, dependency scan and
+  secret scan on this repo; it is `continue-on-error`, so it does not change
+  the result, and the table, annotation and artifacts are the parts that work
+  without the license.
+- Done: the runner repo's own self-check on PR #14 (`actionlint`, `shellcheck`,
+  unit tests) is green.
+- **Not done:** a run on a TypeScript consumer, and a run on a repo that has
+  Code Security enabled (to see the SARIF alerts appear).
 
 ---
 
