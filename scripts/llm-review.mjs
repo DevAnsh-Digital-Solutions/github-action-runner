@@ -42,7 +42,7 @@ import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { callModel, checkToken, resolveConfig, scrub } from './llm-client.mjs';
 import {
-  CHECK_TITLES, STATE_ICON, UNNEEDED_TEXT, blockingStatuses, cell, checkStatuses, isUnneeded, loadChecks, sanitize, upsertComment,
+  CHECK_KEYS, CHECK_TITLES, ENV_PREFIX, STATE_ICON, UNNEEDED_TEXT, blockingStatuses, cell, checkStatuses, isUnneeded, loadChecks, sanitize, upsertComment,
 } from './check-results.mjs';
 
 // Re-exported so existing callers and tests keep importing them from here.
@@ -564,10 +564,7 @@ async function runPreflight() {
 // when none is set (an older caller): the table then keeps its plain wording.
 // A value other than true/false is a hard error, never a silent default.
 function enabledFromEnv() {
-  const names = {
-    lint: 'LINT_ENABLED', tests: 'UNIT_TEST_ENABLED', coverage: 'COVERAGE_ENABLED', dependencies: 'DEPENDENCY_SCAN_ENABLED',
-    secrets: 'SECRET_SCAN_ENABLED', sast: 'SAST_ENABLED',
-  };
+  const names = Object.fromEntries(CHECK_KEYS.map((k) => [k, `${ENV_PREFIX[k]}_ENABLED`]));
   const raw = Object.fromEntries(Object.entries(names).map(([k, n]) => [k, process.env[n] ?? '']));
   if (Object.values(raw).every((v) => v === '')) return undefined;
   // SAST arrived after the other five flags: a caller that sets those and not
@@ -597,14 +594,7 @@ async function runReview() {
   const diffText = readFileSync(diffFile, 'utf8');
 
   const checks = loadChecks({
-    results: {
-      lint: process.env.LINT_RESULT,
-      tests: process.env.UNIT_TEST_RESULT,
-      coverage: process.env.COVERAGE_RESULT,
-      dependencies: process.env.DEPENDENCY_SCAN_RESULT,
-      secrets: process.env.SECRET_SCAN_RESULT,
-      sast: process.env.SAST_RESULT,
-    },
+    results: Object.fromEntries(CHECK_KEYS.map((k) => [k, process.env[`${ENV_PREFIX[k]}_RESULT`]])),
     dirs: {
       lint: process.env.LINT_DIR,
       tests: process.env.TEST_DIR,

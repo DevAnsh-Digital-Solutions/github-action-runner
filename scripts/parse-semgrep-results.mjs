@@ -9,25 +9,22 @@
 // severity logic is testable and does not depend on jq.
 //
 // Usage:
-//   node parse-semgrep-results.mjs <semgrep-json> <fail-on>
-//       -> prints {"total":N,"counts":{...},"atOrAbove":N,"failOn":"ERROR",
-//                  "scannedFiles":N,"scanErrors":{...}}
-//   node parse-semgrep-results.mjs <semgrep-json> <fail-on> markdown
-//       -> the findings table as markdown (for $GITHUB_STEP_SUMMARY)
-//   node parse-semgrep-results.mjs <semgrep-json> <fail-on> text
-//       -> the findings table as aligned plain text (for a step log)
-//   node parse-semgrep-results.mjs <semgrep-json> <fail-on> compact
-//       -> {"total","counts","findings":[{severity,rule,file,line}]}: the file
-//          the CI Result job and the AI review read. No message and no code.
-//   node parse-semgrep-results.mjs <semgrep-json> <fail-on> annotations
-//       -> up to 15 ::error / ::warning / ::notice lines, most severe first, so
-//          the findings show on the PR's "Files changed" tab without a Code
-//          Security license (the SARIF upload needs one on a private repo)
+//   node parse-semgrep-results.mjs <semgrep-json> <fail-on> <out-dir>
+//       Parses the file once and writes, into <out-dir>:
+//         summary.md          counts table and findings table, for $GITHUB_STEP_SUMMARY
+//         findings.txt        the findings table as aligned plain text, for a step log
+//         sast-findings.json  {"total","counts","findings":[{severity,rule,file,line}]},
+//                             the file the CI Result job and the AI review read:
+//                             no message and no code
+//         report.env          scanned=N|unknown, total=N, at_or_above=N (source-able)
+//       and prints up to 15 ::error / ::warning / ::notice lines, most severe
+//       first, so the findings show on the PR's "Files changed" tab without a
+//       Code Security license (the SARIF upload needs one on a private repo).
 //   node parse-semgrep-results.mjs strip-snippets <sarif-in> <sarif-out>
-//       -> copies a SARIF file without the source code Semgrep embeds in it
+//       Copies a SARIF file without the source code Semgrep embeds in it.
 // Exits 0 once the file is parsed, whatever the count: the caller decides what
-// to do with it. Exits 1 (message on stderr) when the file cannot be read or is
-// not Semgrep JSON.
+// to do with it. Exits 1 (message on stderr) when the arguments are wrong, or
+// the file cannot be read or is not Semgrep JSON.
 //
 // Severity. Semgrep rules carry one of three levels, ERROR, WARNING and INFO.
 // docs/CHECK-POLICY.md says SAST blocks on CRITICAL: that is Semgrep's top
@@ -36,8 +33,10 @@
 // WARNING, LOW into INFO). A level this script does not know counts as WARNING:
 // it is shown and never blocks, but is not silently dropped.
 
-import { readFileSync, writeFileSync } from 'node:fs';
+import { mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { escapeData, escapeProperty } from './summarize-sarif.mjs';
 
 export const TIERS = ['ERROR', 'WARNING', 'INFO'];
 const RANK = { ERROR: 3, WARNING: 2, INFO: 1 };
@@ -104,18 +103,18 @@ export function scanErrors(json) {
   return { total: errors.length, fatal, warnings: errors.length - fatal };
 }
 
-// summarizeFindings(findings, failOn, json) -> the default-mode JSON.
+// summarizeFindings(findings, failOn, json) -> {total, counts, atOrAbove,
+// failOn, scannedFiles, scanErrors}
 export function summarizeFindings(findings, failOn, json) {
   const threshold = normalizeFailOn(failOn);
-  const counts = countBySeverity(findings);
   return {
     total: findings.length,
-    counts,
+    counts: countBySeverity(findings),
     atOrAbove: findings.filter((f) => RANK[f.severity] >= RANK[threshold]).length,
     failOn: threshold,
     // paths.scanned is every file Semgrep looked at; null if the field is missing.
-    scannedFiles: Array.isArray(json?.paths?.scanned) ? json.paths.scanned.length : null,
-    scanErrors: scanErrors(json ?? {}),
+    scannedFiles: Array.isArray(json.paths?.scanned) ? json.paths.scanned.length : null,
+    scanErrors: scanErrors(json),
   };
 }
 
@@ -131,7 +130,7 @@ export function compactFindings(findings, { maxItems = 50 } = {}) {
 }
 
 const HEADERS = ['Severity', 'Rule', 'Location', 'Message'];
-const shortRule = (rule) => rule.split('.').slice(-1)[0] || rule;
+const shortRule = (rule) => rule.split('.').pop() || rule;
 const clip = (text, max) => (text.length > max ? `${text.slice(0, max - 1)}…` : text);
 const mdCell = (text) => String(text).replace(/\|/g, '\\|').replace(/[\r\n]+/g, ' ');
 const where = (f) => (f.line ? `${f.file}:${f.line}` : f.file);
@@ -160,87 +159,100 @@ export function formatFindingsText(findings) {
   return [line(HEADERS), line(widths.map((w) => '-'.repeat(w))), ...rows.map(line)].join('\n');
 }
 
-// stripSnippets(sarif) -> the same SARIF without source code. Semgrep copies
-// the matched lines into every result (region.snippet, contextRegion.snippet).
-// GitHub code scanning shows the code from the repository itself, so the
-// snippets only matter in the retained artifact, where a hard-coded credential
-// on a flagged line would otherwise sit downloadable for 30 days.
-export function stripSnippets(sarif) {
-  const copy = JSON.parse(JSON.stringify(sarif));
-  const walk = (node) => {
-    if (Array.isArray(node)) { node.forEach(walk); return; }
-    if (!node || typeof node !== 'object') return;
-    delete node.snippet;
-    if (node.contextRegion) delete node.contextRegion;
-    Object.values(node).forEach(walk);
-  };
-  walk(copy);
-  return copy;
+// formatSummaryMarkdown(summary, findings) -> the job summary section: the
+// counts per level, how many files were scanned, any scan problems, and the
+// findings table when there are findings.
+export function formatSummaryMarkdown(summary, findings) {
+  const e = summary.scanErrors;
+  const files = summary.scannedFiles ?? 'an unknown number of';
+  const note = e.total > 0
+    ? `\n\nSemgrep reported ${e.total} problem(s) while scanning (${e.warnings} warning, ${e.fatal} error): some code may not have been analyzed.`
+    : '';
+  const lines = [
+    '### SAST (Semgrep)',
+    '| Severity | Count |',
+    '|---|---|',
+    `| Error (blocking by default) | ${summary.counts.ERROR} |`,
+    `| Warning | ${summary.counts.WARNING} |`,
+    `| Info | ${summary.counts.INFO} |`,
+    '',
+    `Scanned ${files} file(s). Fails on: ${summary.failOn} and above — ${summary.atOrAbove} finding(s) at/above.${note}`,
+  ];
+  // Shown on a pass too: findings below the blocking level are still worth reading.
+  if (findings.length > 0) lines.push('#### Findings', formatFindingsMarkdown(findings));
+  return lines.join('\n');
 }
 
-// workflow-command escaping: a message with a newline or % would otherwise
-// end the command early or be mangled.
-const CR = String.fromCharCode(13);
-const LF = String.fromCharCode(10);
-const escData = (t) => String(t).replace(/%/g, "%25").split(CR).join("%0D").split(LF).join("%0A");
-const escProp = (t) => escData(t).replace(/:/g, '%3A').replace(/,/g, '%2C');
+// stripSnippets(sarif) -> JSON text of the same SARIF without source code.
+// Semgrep copies the matched lines into every result (region.snippet,
+// contextRegion.snippet). GitHub code scanning shows the code from the
+// repository itself, so the snippets only matter in the retained artifact,
+// where a hard-coded credential on a flagged line would otherwise sit
+// downloadable for 30 days. The input object is not modified.
+export function stripSnippets(sarif) {
+  return JSON.stringify(sarif, (key, value) => (key === 'snippet' || key === 'contextRegion' ? undefined : value));
+}
+
 const LEVEL = { ERROR: 'error', WARNING: 'warning', INFO: 'notice' };
 
 // formatAnnotations(findings, {max}) -> workflow-command lines, most severe first.
 export function formatAnnotations(findings, { max = 15 } = {}) {
   return findings.slice(0, max).map((f) => {
-    const loc = `file=${escProp(f.file)}${f.line ? `,line=${f.line}` : ''}`;
-    return `::${LEVEL[f.severity]} ${loc},title=${escProp(`SAST ${f.severity}: ${shortRule(f.rule)}`)}::${escData(clip(f.message, 300))}`;
+    const loc = `file=${escapeProperty(f.file)}${f.line ? `,line=${f.line}` : ''}`;
+    return `::${LEVEL[f.severity]} ${loc},title=${escapeProperty(`SAST ${f.severity}: ${shortRule(f.rule)}`)}::${escapeData(clip(f.message, 300))}`;
   });
 }
+
+// writeReport(json, failOn, outDir) -> {summary, annotations}: parses once and
+// writes every file the SAST action needs (see the usage block above).
+export function writeReport(json, failOn, outDir) {
+  const findings = extractFindings(json);
+  const summary = summarizeFindings(findings, failOn, json);
+  mkdirSync(outDir, { recursive: true });
+  writeFileSync(join(outDir, 'summary.md'), formatSummaryMarkdown(summary, findings));
+  writeFileSync(join(outDir, 'findings.txt'), formatFindingsText(findings));
+  writeFileSync(join(outDir, 'sast-findings.json'), JSON.stringify(compactFindings(findings)));
+  writeFileSync(
+    join(outDir, 'report.env'),
+    `scanned=${summary.scannedFiles ?? 'unknown'}\ntotal=${summary.total}\nat_or_above=${summary.atOrAbove}\n`,
+  );
+  return { summary, annotations: formatAnnotations(findings) };
+}
+
+const fail = (message) => {
+  console.error(message);
+  process.exit(1);
+};
 
 function main() {
   const [, , first, second, third] = process.argv;
 
   if (first === 'strip-snippets') {
-    if (!second || !third) {
-      console.error('usage: node parse-semgrep-results.mjs strip-snippets <sarif-in> <sarif-out>');
-      process.exit(1);
-    }
+    if (!second || !third) fail('usage: node parse-semgrep-results.mjs strip-snippets <sarif-in> <sarif-out>');
     try {
-      writeFileSync(third, JSON.stringify(stripSnippets(JSON.parse(readFileSync(second, 'utf8')))));
+      writeFileSync(third, stripSnippets(JSON.parse(readFileSync(second, 'utf8'))));
     } catch (err) {
-      console.error(`could not strip snippets from '${second}': ${err.message}`);
-      process.exit(1);
+      fail(`could not strip snippets from '${second}': ${err.message}`);
     }
-    process.exit(0);
+    return;
   }
 
-  const modes = ['markdown', 'text', 'compact', 'annotations'];
-  if (!first || !second || (third !== undefined && !modes.includes(third))) {
-    console.error('usage: node parse-semgrep-results.mjs <semgrep-json> <fail-on> [markdown|text|compact|annotations]');
-    process.exit(1);
-  }
+  if (!first || !second || !third) fail('usage: node parse-semgrep-results.mjs <semgrep-json> <fail-on> <out-dir>');
   try {
     normalizeFailOn(second);
   } catch (err) {
-    console.error(err.message);
-    process.exit(1);
+    fail(err.message); // before reading the file, so a typo is not reported as a parse error
   }
   let text;
   try {
     text = readFileSync(first, 'utf8');
   } catch (err) {
-    console.error(`could not read semgrep results file '${first}': ${err.message}`);
-    process.exit(1);
+    fail(`could not read semgrep results file '${first}': ${err.message}`);
   }
   try {
-    const json = JSON.parse(text);
-    const findings = extractFindings(json);
-    if (third === 'markdown') console.log(formatFindingsMarkdown(findings));
-    else if (third === 'text') console.log(formatFindingsText(findings));
-    else if (third === 'compact') console.log(JSON.stringify(compactFindings(findings)));
-    else if (third === 'annotations') formatAnnotations(findings).forEach((l) => console.log(l));
-    else console.log(JSON.stringify(summarizeFindings(findings, second, json)));
-    process.exit(0);
+    writeReport(JSON.parse(text), second, third).annotations.forEach((l) => console.log(l));
   } catch (err) {
-    console.error(`could not parse semgrep results file '${first}': ${err.message}`);
-    process.exit(1);
+    fail(`could not parse semgrep results file '${first}': ${err.message}`);
   }
 }
 

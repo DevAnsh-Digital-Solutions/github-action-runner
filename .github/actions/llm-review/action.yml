@@ -91,29 +91,29 @@ inputs:
     required: false
     default: 'package-lock.json,pnpm-lock.yaml,yarn.lock,poetry.lock,Pipfile.lock,uv.lock,*.min.js,*.map,dist/**,build/**,coverage/**,*.g.dart,*.freezed.dart,*_pb2.py,*_pb2.pyi,*.snap,**/__generated__/**'
   lint_enabled:
-    description: "Whether the lint check is turned on (review mode). With all five *_enabled set, the comment's table uses the CI Result wording. Empty: plain wording."
+    description: "Whether the lint check is turned on (review mode). With every *_enabled input set, the comment's table uses the CI Result wording. Empty: plain wording."
     required: false
     default: ''
   unit_test_enabled:
-    description: "Whether the unit-test check is turned on (review mode). With all five *_enabled set, the comment's table uses the CI Result wording. Empty: plain wording."
+    description: "Whether the unit-test check is turned on (review mode). With every *_enabled input set, the comment's table uses the CI Result wording. Empty: plain wording."
     required: false
     default: ''
   coverage_enabled:
-    description: "Whether the coverage check is turned on (review mode). With all five *_enabled set, the comment's table uses the CI Result wording. Empty: plain wording."
+    description: "Whether the coverage check is turned on (review mode). With every *_enabled input set, the comment's table uses the CI Result wording. Empty: plain wording."
     required: false
     default: ''
   dependency_scan_enabled:
-    description: "Whether the dependency-scan check is turned on (review mode). With all five *_enabled set, the comment's table uses the CI Result wording. Empty: plain wording."
+    description: "Whether the dependency-scan check is turned on (review mode). With every *_enabled input set, the comment's table uses the CI Result wording. Empty: plain wording."
     required: false
     default: ''
   secret_scan_enabled:
-    description: "Whether the secret-scan check is turned on (review mode). With all five *_enabled set, the comment's table uses the CI Result wording. Empty: plain wording."
+    description: "Whether the secret-scan check is turned on (review mode). With every *_enabled input set, the comment's table uses the CI Result wording. Empty: plain wording."
     required: false
     default: ''
   sast_enabled:
-    description: "Whether the SAST check is turned on (review mode). Part of the CI Result wording of the comment's table. Empty counts as off."
+    description: "Whether the SAST check is turned on (review mode). Part of the CI Result wording of the comment's table. Empty counts as off when the other *_enabled inputs are set."
     required: false
-    default: 'false'
+    default: ''
   sast_result:
     description: "Result of the SAST job (review mode)."
     required: false

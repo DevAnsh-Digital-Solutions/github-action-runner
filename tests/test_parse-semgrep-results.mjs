@@ -14,7 +14,7 @@ import { join } from 'node:path';
 import { spawnSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import {
-  compactFindings, countBySeverity, extractFindings, formatAnnotations, formatFindingsMarkdown, formatFindingsText,
+  compactFindings, countBySeverity, extractFindings, formatAnnotations, formatFindingsMarkdown, formatFindingsText, formatSummaryMarkdown,
   normalizeFailOn, normalizeSeverity, scanErrors, stripSnippets, summarizeFindings,
 } from '../scripts/parse-semgrep-results.mjs';
 import { checkStatuses, summarizeSast } from '../scripts/check-results.mjs';
@@ -225,9 +225,10 @@ test('stripSnippets: removes embedded source lines and nothing else', () => {
     }],
   };
   const original = JSON.stringify(sarif);
-  const cleaned = stripSnippets(sarif);
+  const text = stripSnippets(sarif);
   assert.equal(JSON.stringify(sarif), original, 'the input is not modified');
-  assert.doesNotMatch(JSON.stringify(cleaned), /AKIA|more code|snippet|contextRegion/);
+  assert.doesNotMatch(text, /AKIA|more code|snippet|contextRegion/);
+  const cleaned = JSON.parse(text);
   const loc = cleaned.runs[0].results[0].locations[0].physicalLocation;
   assert.deepEqual(loc.region, { startLine: 3, endLine: 3 });
   assert.equal(loc.artifactLocation.uri, 'app.py');
@@ -241,44 +242,56 @@ function runCli(args, fileContents) {
   const dir = mkdtempSync(join(tmpdir(), 'parse-semgrep-'));
   const file = join(dir, 'semgrep-results.json');
   if (fileContents !== undefined) writeFileSync(file, fileContents);
-  const r = spawnSync(process.execPath, [SCRIPT, ...args.map((a) => (a === '<file>' ? file : a))], { encoding: 'utf8' });
-  return { ...r, dir, file };
+  const out = join(dir, 'out');
+  const r = spawnSync(process.execPath, [SCRIPT, ...args.map((a) => (a === '<file>' ? file : a === '<out>' ? out : a))], { encoding: 'utf8' });
+  return { ...r, dir, file, out };
 }
 
-test('CLI: default mode prints the summary JSON', () => {
-  const r = runCli(['<file>', 'ERROR'], JSON.stringify(SAMPLE));
+test('CLI: report mode writes the summary, text table, compact file and env file, and prints annotations', () => {
+  const r = runCli(['<file>', 'ERROR', '<out>'], JSON.stringify(SAMPLE));
   assert.equal(r.status, 0, r.stderr);
-  const s = JSON.parse(r.stdout);
-  assert.equal(s.total, 3);
-  assert.equal(s.atOrAbove, 1);
-  assert.equal(s.scannedFiles, 2);
+  assert.equal(r.stdout.trim().split('\n').length, 3, 'one annotation per finding');
+  const summary = readFileSync(join(r.out, 'summary.md'), 'utf8');
+  assert.match(summary, /^### SAST \(Semgrep\)/);
+  assert.match(summary, /Scanned 2 file\(s\)\. Fails on: ERROR and above — 1 finding\(s\) at\/above\./);
+  assert.match(summary, /\| Severity \| Rule \|/);
+  assert.match(readFileSync(join(r.out, 'findings.txt'), 'utf8'), /^Severity/);
+  const compact = JSON.parse(readFileSync(join(r.out, 'sast-findings.json'), 'utf8'));
+  assert.equal(compact.total, 3);
+  assert.equal(readFileSync(join(r.out, 'report.env'), 'utf8'), 'scanned=2\ntotal=3\nat_or_above=1\n');
 });
 
-test('CLI: markdown, text, compact and annotations modes', () => {
-  const md = runCli(['<file>', 'ERROR', 'markdown'], JSON.stringify(SAMPLE));
-  assert.match(md.stdout, /\| Severity \| Rule \|/);
-  const text = runCli(['<file>', 'ERROR', 'text'], JSON.stringify(SAMPLE));
-  assert.match(text.stdout, /^Severity/);
-  const compact = runCli(['<file>', 'ERROR', 'compact'], JSON.stringify(SAMPLE));
-  assert.equal(JSON.parse(compact.stdout).total, 3);
-  const ann = runCli(['<file>', 'ERROR', 'annotations'], JSON.stringify(SAMPLE));
-  assert.equal(ann.stdout.trim().split('\n').length, 3);
+test('CLI: report mode on a clean scan prints no annotations and no findings table', () => {
+  const r = runCli(['<file>', 'WARNING', '<out>'], JSON.stringify({ results: [], errors: [], paths: { scanned: ['a.py'] } }));
+  assert.equal(r.status, 0, r.stderr);
+  assert.equal(r.stdout, '');
+  const summary = readFileSync(join(r.out, 'summary.md'), 'utf8');
+  assert.doesNotMatch(summary, /#### Findings/);
+  assert.equal(readFileSync(join(r.out, 'report.env'), 'utf8'), 'scanned=1\ntotal=0\nat_or_above=0\n');
+});
+
+test('formatSummaryMarkdown: scan problems are called out, and an unknown file count is not shown as 0', () => {
+  const json = { results: [], errors: [{ level: 'warn' }, { level: 'error' }] };
+  const summary = summarizeFindings([], 'ERROR', json);
+  const md = formatSummaryMarkdown(summary, []);
+  assert.match(md, /Scanned an unknown number of file\(s\)/);
+  assert.match(md, /2 problem\(s\) while scanning \(1 warning, 1 error\)/);
 });
 
 test('CLI: an invalid fail_on exits 1 with the allowed values, before reading the file', () => {
-  const r = runCli(['<file>', 'CRITICAL']);
+  const r = runCli(['<file>', 'CRITICAL', '<out>']);
   assert.equal(r.status, 1);
   assert.match(r.stderr, /invalid fail_on 'CRITICAL'. Expected one of: ERROR, WARNING, INFO/);
 });
 
 test('CLI: an unreadable or non-Semgrep file exits 1 with a clear message', () => {
-  const missing = runCli(['<file>', 'ERROR']);
+  const missing = runCli(['<file>', 'ERROR', '<out>']);
   assert.equal(missing.status, 1);
   assert.match(missing.stderr, /could not read semgrep results file/);
-  const bad = runCli(['<file>', 'ERROR'], '{"hello":1}');
+  const bad = runCli(['<file>', 'ERROR', '<out>'], '{"hello":1}');
   assert.equal(bad.status, 1);
   assert.match(bad.stderr, /could not parse semgrep results file/);
-  const notJson = runCli(['<file>', 'ERROR'], 'oops');
+  const notJson = runCli(['<file>', 'ERROR', '<out>'], 'oops');
   assert.equal(notJson.status, 1);
 });
 
@@ -299,6 +312,10 @@ test('CLI: strip-snippets writes a copy without code and exits 1 on a bad input'
   const bad = spawnSync(process.execPath, [SCRIPT, 'strip-snippets', join(dir, 'missing.sarif'), output], { encoding: 'utf8' });
   assert.equal(bad.status, 1);
   assert.match(bad.stderr, /could not strip snippets/);
+  // The action strips in place: input and output may be the same file.
+  const inPlace = spawnSync(process.execPath, [SCRIPT, 'strip-snippets', input, input], { encoding: 'utf8' });
+  assert.equal(inPlace.status, 0, inPlace.stderr);
+  assert.doesNotMatch(readFileSync(input, 'utf8'), /secret = 1|snippet/);
 });
 
 for (const { name, fn } of queue) {

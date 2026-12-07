@@ -15,6 +15,7 @@ import { extractResults } from './summarize-sarif.mjs';
 import { parseJunit } from './summarize-junit.mjs';
 import { buildResult, parseCoverageText } from './parse-coverage.mjs';
 import { extractFindings } from './parse-osv-results.mjs';
+import { TIERS as SAST_TIERS } from './parse-semgrep-results.mjs';
 
 // ---------------------------------------------------------------------------
 // Check outputs -> compact facts
@@ -167,8 +168,6 @@ export function summarizeSecrets(sarifText, { workspace = process.env.GITHUB_WOR
   return { total: all.length, files, findings: all.slice(0, maxItems).map((r) => ({ rule: r.ruleId, file: r.file, line: r.line })) };
 }
 
-const SAST_TIERS = ['ERROR', 'WARNING', 'INFO'];
-
 // summarizeSast(text, {maxItems}) -> {total, counts, findings}
 // From sast-findings.json, the file the SAST action writes for this purpose:
 // severity, rule, file and line only. Semgrep's own message is not in it on
@@ -204,7 +203,7 @@ export function sanitize(text) {
 
 export const cell = (text) => sanitize(text).replace(/\|/g, '\\|').replace(/\n/g, ' ');
 
-// checkStatuses(checks) -> {lint, tests, coverage, dependencies, secrets}, each
+// checkStatuses(checks) -> {lint, tests, coverage, dependencies, secrets, sast}, each
 // {state, text}. state: pass | warn | fail | skipped | nodata. Derived from the
 // real outputs, never from the model.
 export function checkStatuses(checks) {
@@ -322,8 +321,12 @@ export function loadChecks({ results, dirs, threshold, changedFiles = [] }) {
 
 export const CHECK_KEYS = ['lint', 'tests', 'coverage', 'dependencies', 'secrets', 'sast'];
 
+// The env-var prefix each check's workflow inputs use: <PREFIX>_ENABLED,
+// <PREFIX>_RESULT and <PREFIX>_DIR (read by ci-result.mjs and llm-review.mjs).
+export const ENV_PREFIX = { lint: 'LINT', tests: 'UNIT_TEST', coverage: 'COVERAGE', dependencies: 'DEPENDENCY_SCAN', secrets: 'SECRET_SCAN', sast: 'SAST' };
+
 // The checks enable_skip_unchanged may skip on a PR that changes only
-// skip-listed files. The secret and dependency scans are never skipped.
+// skip-listed files. The secret, dependency and SAST scans are never skipped.
 export const SKIPPABLE_KEYS = ['lint', 'tests', 'coverage'];
 
 export const UNNEEDED_TEXT = 'not needed: only skip-listed files changed (docs, images, …)';
