@@ -89,7 +89,9 @@ when a ticket is required (fail-open while advisory). The comparison of the
 diff against the ticket's acceptance criteria is done by the LLM, so it is
 part of the LLM PR review and is advisory like the rest of it. On public
 repos the ticket's content is kept out of comments, summaries and artifacts
-by default (`notion_ticket_details: auto`).
+by default (`notion_ticket_details: auto`). The ticket comment (laid out as a
+PR template) is posted by the deterministic job; the AI review only fills in
+its Description and tests, which never affect the check's result.
 
 **SBOM generation** runs on push/tag to `main` and produces a non-blocking
 artifact. It's a compliance/traceability output, not a gate — generating it

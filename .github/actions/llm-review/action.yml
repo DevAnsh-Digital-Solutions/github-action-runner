@@ -21,7 +21,9 @@
 #                    has the model judge each acceptance criterion against
 #                    the diff. It publishes the review as one PR comment
 #                    (created once, updated on each push, with a checkbox per
-#                    point) and in the job summary.
+#                    point) and in the job summary. With the ticket check on,
+#                    it also fills the ticket comment's Description, tests
+#                    and type in (the Notion Ticket job posted it first).
 #       The review is ADVISORY: it never changes any other check's result, and
 #       central-ci.yml marks both LLM jobs continue-on-error.
 # Providers: openai-compatible (OpenAI, Gemini's OpenAI endpoint, Groq,
@@ -172,6 +174,10 @@ inputs:
     description: "Same as the notion-ticket action's exempt_authors."
     required: false
     default: 'dependabot[bot],renovate[bot]'
+  notion_type_property:
+    description: "Same as the notion-ticket action's type_property."
+    required: false
+    default: 'Type'
   lint_result:
     description: "Result of the lint job: success, failure, cancelled or skipped (review mode)."
     required: false
@@ -410,6 +416,7 @@ runs:
         NOTION_MAX_TICKET_KB: ${{ inputs.notion_max_ticket_kb }}
         NOTION_TICKET_DETAILS: ${{ inputs.notion_ticket_details }}
         NOTION_EXEMPT_AUTHORS: ${{ inputs.notion_exempt_authors }}
+        NOTION_TYPE_PROPERTY: ${{ inputs.notion_type_property }}
         TICKET_FILE: ${{ runner.temp }}/llm-review/ticket/ticket.json
       run: |
         set -euo pipefail
@@ -484,6 +491,26 @@ runs:
         # Creates the comment once and edits it on later pushes. A failure to
         # post (fork PR, read-only token) is a warning, not a failure.
         node "${GITHUB_ACTION_PATH}/../../../scripts/llm-review.mjs" post "${REVIEW_FILE}"
+
+    - name: Fill in the ticket comment
+      # The Notion Ticket job posted the PR-template comment with placeholders;
+      # this updates it with the AI's Description, tests and type.
+      if: inputs.mode == 'review' && inputs.notion_ticket_enabled == 'true'
+      shell: bash
+      env:
+        GITHUB_TOKEN: ${{ inputs.github_token }}
+        PR_NUMBER: ${{ github.event.pull_request.number }}
+        COMMENT_FILE: ${{ runner.temp }}/llm-review/out/ticket-comment.md
+      run: |
+        set -euo pipefail
+        # No file: the ticket check skipped this PR (exempt bot, fork) and
+        # posted no comment, or the ticket could not be read.
+        if [ ! -f "${COMMENT_FILE}" ]; then
+          echo "::notice::No ticket comment to fill in (the Notion Ticket check posted none for this PR)."
+          exit 0
+        fi
+        # Keeps the author's ticks; a failure to post is a warning.
+        node "${GITHUB_ACTION_PATH}/../../../scripts/notion-ticket.mjs" post "${COMMENT_FILE}"
 
     - name: Upload review artifact
       if: inputs.mode == 'review' && !cancelled()

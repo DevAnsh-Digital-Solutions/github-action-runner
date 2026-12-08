@@ -30,7 +30,12 @@ import {
   lookupTicket,
   publicResult,
   renderTicketComment,
+  AUTHOR_CHECKLIST,
+  CHANGE_TYPES,
+  changeTypes,
+  mergeAuthorTicks,
 } from '../scripts/notion-ticket.mjs';
+import { upsertComment } from '../scripts/check-results.mjs';
 
 let failures = 0;
 const queue = [];
@@ -325,27 +330,102 @@ const FOUND = {
   criteria: [{ text: 'Works on Safari', checked: true }, { text: 'Shows @team an error', checked: null }], criteriaTotal: 3, text: '',
 };
 
-test('renderTicketComment: full mode lists the criteria as a checklist, escaped', () => {
+test('renderTicketComment: the PR-template sections, criteria escaped', () => {
   const md = renderTicketComment(FOUND, { details: 'full', sha: 'abcdef123' });
   assert.ok(md.startsWith(MARKER));
-  assert.match(md, /## 🎫 Ticket \[TASK-142 — Fix login &lt;b&gt;\]\(https:\/\/www\.notion\.so\//);
+  const headings = md.split('\n').filter((l) => l.startsWith('## '));
+  assert.deepEqual(headings, ['## Description', '## Type of Change', '## How Has This Been Tested?', '## Acceptance criteria (3)', '## Checklist']);
+  assert.match(md, /Fixes \[TASK-142 — Fix login &lt;b&gt;\]\(https:\/\/www\.notion\.so\/[^)]*\) · Notion status: In progress/);
   assert.match(md, /- \[x\] Works on Safari/);
   assert.match(md, /- \[ \] Shows @​team an error/);
   assert.match(md, /…and 1 more in the ticket/);
+  for (const item of AUTHOR_CHECKLIST) assert.ok(md.includes(`- [ ] ${item}`), item);
+  for (const label of Object.values(CHANGE_TYPES)) assert.ok(md.includes(`- [ ] ${label}`), label);
+  assert.match(md, /AI review is off/);
   assert.match(md, /commit `abcdef1`/);
 });
 
-test('renderTicketComment: link mode shows no title or criteria', () => {
+test('renderTicketComment: link mode shows no title, status or criteria', () => {
   const md = renderTicketComment(FOUND, { details: 'link' });
-  assert.match(md, /## 🎫 Ticket \[TASK-142\]\(/);
-  assert.doesNotMatch(md, /Safari|Fix/);
-  assert.match(md, /3 acceptance criteria.*repository is public/);
+  assert.match(md, /Fixes \[TASK-142\]\(/);
+  assert.doesNotMatch(md, /Safari|Fix login|In progress/);
+  assert.match(md, /## Acceptance criteria \(3\)[\s\S]*repository is public/);
 });
 
 test('renderTicketComment: missing ticket says how to fix, and whether it blocks', () => {
   const r = { status: 'no-ref', reason: 'no ticket found in the PR: add TASK-123' };
-  assert.match(renderTicketComment(r, { details: 'full', required: true }), /❌ No linked ticket[\s\S]*check fails until/);
+  const md = renderTicketComment(r, { details: 'full', required: true });
+  assert.match(md, /❌ \*\*No linked ticket:\*\* no ticket found[\s\S]*check fails until/);
+  assert.match(md, /## Checklist/);
+  assert.doesNotMatch(md, /## Acceptance criteria/);
   assert.doesNotMatch(renderTicketComment(r, { details: 'full', required: false }), /fails until/);
+});
+
+test('renderTicketComment: AI review pending, then filled in', () => {
+  const pending = renderTicketComment(FOUND, { details: 'full', aiReview: true });
+  assert.match(pending, /The AI review fills in a summary of the changes once it has run/);
+  assert.match(pending, /The AI review fills in the tests/);
+  const ai = { summary: 'Adds <b>slugify</b>.', tests: [{ file: 'tests/test_x.py', name: 'lowercases' }], types: ['feature'] };
+  const done = renderTicketComment(FOUND, { details: 'full', aiReview: true, ai, testsPassed: true });
+  assert.match(done, /## Description\n\nAdds &lt;b&gt;slugify&lt;\/b&gt;\./);
+  assert.match(done, /- \[x\] `tests\/test_x\.py` — lowercases/);
+  assert.match(done, /- \[x\] New feature/);
+  assert.match(done, /Ticked from the AI review \(a suggestion\)/);
+  // A Type decided by the AI is not left to the author.
+  assert.doesNotMatch(done.split('## How Has')[0].split('## Type of Change')[1], /author-ticks/);
+  assert.match(renderTicketComment(FOUND, { details: 'full', aiReview: true, ai, testsPassed: false }), /- \[ \] `tests\/test_x\.py`/);
+  assert.match(renderTicketComment(FOUND, { details: 'full', aiReview: true, ai: { ...ai, tests: [] } }), /found no added or changed tests/);
+  assert.match(renderTicketComment(FOUND, { details: 'full', aiReview: true, aiNote: 'no AI summary (docs only)' }), /_Not filled in: no AI summary \(docs only\)\._/);
+});
+
+test('changeTypes: PR title prefix first, then the ticket type', () => {
+  assert.deepEqual(changeTypes({ title: 'feat: add x' }), { types: ['feature'], source: 'the PR title (`feat:`)' });
+  assert.deepEqual(changeTypes({ title: '[TASK-1] fix(api)!: y' }).types, ['bug', 'breaking']);
+  assert.deepEqual(changeTypes({ title: 'refactor: z', body: 'BREAKING CHANGE: gone' }).types, ['docs', 'breaking']);
+  assert.deepEqual(changeTypes({ title: 'chore: deps' }, 'Bug').types, ['bug']);
+  assert.match(changeTypes({ title: 'Add x' }, 'Story').source, /ticket's type \(Story\)/);
+  assert.deepEqual(changeTypes({ title: 'Add x' }, ''), { types: [], source: '' });
+  assert.deepEqual(changeTypes(null, 'Something else'), { types: [], source: '' });
+  const md = renderTicketComment({ ...FOUND, ticketType: 'Bug' }, { details: 'full', pr: { title: 'feat: x' }, ai: { summary: '', tests: [], types: ['docs'] } });
+  assert.match(md, /- \[ \] Bug fix[\s\S]*- \[x\] New feature[\s\S]*- \[ \] Documentation/);
+});
+
+test('mergeAuthorTicks: keeps the author\'s ticks in author sections only', () => {
+  const fresh = renderTicketComment(FOUND, { details: 'full' });
+  const ticked = fresh
+    .replace(`- [ ] ${AUTHOR_CHECKLIST[1]}`, `- [x] ${AUTHOR_CHECKLIST[1]}`)
+    .replace(`- [ ] ${CHANGE_TYPES.bug}`, `- [X] ${CHANGE_TYPES.bug}`)
+    .replace('- [ ] Shows @​team an error', '- [x] Shows @​team an error');
+  const merged = mergeAuthorTicks(ticked, fresh);
+  assert.ok(merged.includes(`- [x] ${AUTHOR_CHECKLIST[1]}`));
+  assert.ok(merged.includes(`- [x] ${CHANGE_TYPES.bug}`));
+  assert.ok(merged.includes(`- [ ] ${AUTHOR_CHECKLIST[0]}`));
+  // Criteria ticks are Notion's, so a refresh resets them.
+  assert.match(merged, /- \[ \] Shows @​team an error/);
+  // Once the Type comes from the PR title, the bot decides it.
+  const typed = renderTicketComment(FOUND, { details: 'full', pr: { title: 'feat: x' } });
+  assert.ok(mergeAuthorTicks(ticked, typed).includes(`- [ ] ${CHANGE_TYPES.bug}`));
+  assert.equal(mergeAuthorTicks('', fresh), fresh);
+});
+
+test('upsertComment: merge combines the existing body with the new one', async () => {
+  const calls = [];
+  const fetchImpl = async (url, init) => {
+    calls.push({ url, init });
+    const body = init.method === 'GET' ? [{ id: 9, body: `${MARKER}\nold`, user: { login: 'github-actions[bot]' } }] : {};
+    return { ok: true, status: 200, text: async () => JSON.stringify(body) };
+  };
+  const r = await upsertComment(`${MARKER}\nnew`, { marker: MARKER, repo: 'o/r', prNumber: '1', token: 't', fetchImpl, merge: (a, b) => `${a}|${b}` });
+  assert.equal(r.action, 'updated');
+  assert.equal(JSON.parse(calls[1].init.body).body, `${MARKER}\nold|${MARKER}\nnew`);
+});
+
+test('lookupTicket: reads the ticket type when the property exists', async () => {
+  const db = { ...DATABASE, properties: { ...DATABASE.properties, Type: { type: 'select', select: {} } } };
+  const page = { ...PAGE_OBJ, properties: { ...PAGE_OBJ.properties, Type: { type: 'select', select: { name: 'Bug' } } } };
+  const routes = { ...standardRoutes(), [`GET /databases/${DB_UUID}`]: () => [200, db], [`POST /databases/${DB_UUID}/query`]: () => [200, { results: [page] }] };
+  assert.equal((await lookupTicket({ client: client(routes), databaseId: DB, pr: PR(), settings: { ...SETTINGS, typeProperty: 'Type' } })).ticketType, 'Bug');
+  assert.equal((await lookupTicket({ client: client(standardRoutes()), databaseId: DB, pr: PR(), settings: { ...SETTINGS, typeProperty: 'Type' } })).ticketType, '');
 });
 
 // --- CLI ---
@@ -376,7 +456,7 @@ function runCli(mode, { event, env = {}, routes } = {}) {
       GITHUB_STEP_SUMMARY: summary, GITHUB_OUTPUT: output, OUTPUT_DIR: join(dir, 'out'), TICKET_FILE: join(dir, 'ticket', 'ticket.json'),
       NOTION_DATABASE_ID: DB, NOTION_TICKET_DETAILS: 'auto', NOTION_REQUIRE_TICKET: 'false', POST_COMMENT: 'true',
       NOTION_MAX_CRITERIA: '20', NOTION_MAX_TICKET_KB: '16', NOTION_EXEMPT_AUTHORS: 'dependabot[bot]', NOTION_CRITERIA_HEADING: 'Acceptance criteria',
-      NOTION_TOKEN: 'secret_tok', HEAD_SHA: 'abc1234',
+      NOTION_TOKEN: 'secret_tok', HEAD_SHA: 'abc1234', AI_REVIEW: 'false',
       ...env,
     },
   });
@@ -409,7 +489,8 @@ test('CLI check: found ticket passes, writes the public result, comment and summ
   assert.equal(r.status, 0, r.stderr);
   assert.deepEqual(JSON.parse(r.result), { status: 'found', reason: '', id: 'TASK-142', url: PAGE_OBJ.url, criteriaTotal: 2, required: false });
   assert.match(r.comment, /Login works on Safari 17/);
-  assert.match(r.summary, /Ticket \[TASK-142 — Fix login on Safari\]/);
+  assert.match(r.summary, /Fixes \[TASK-142 — Fix login on Safari\]/);
+  assert.match(r.summary, /## Checklist/);
   assert.match(r.output, /comment=true/);
 });
 
@@ -422,7 +503,7 @@ test('CLI check: a missing ticket warns, or fails when required', () => {
   assert.equal(req.status, 1);
   assert.match(req.stderr, /::error::Notion ticket: no ticket found/);
   assert.equal(JSON.parse(req.result).status, 'no-ref');
-  assert.match(req.comment, /❌ No linked ticket/);
+  assert.match(req.comment, /❌ \*\*No linked ticket/);
 });
 
 test('CLI check: a setup problem always fails, even when not required', () => {
@@ -457,6 +538,8 @@ test('CLI check: push events, exempt authors and token-less fork PRs are skipped
   const f = runCli('check', { event: fork, routes: cliRoutes, env: { NOTION_TOKEN: '', NOTION_REQUIRE_TICKET: 'true' } });
   assert.equal(f.status, 0);
   assert.equal(JSON.parse(f.result).status, 'skipped');
+  // Skipped PRs get no template comment.
+  assert.match(bot.output, /comment=false/);
 });
 
 test('CLI check: a fork PR with a known prefix still needs an ID in the title', () => {

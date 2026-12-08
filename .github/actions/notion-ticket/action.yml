@@ -4,14 +4,18 @@
 #       names (ticket ID such as TASK-142 in the PR title or branch name, or a
 #       Notion page link in the description), reads it from the configured
 #       Notion database, and writes:
-#         - the ticket (link, status, acceptance criteria as a checklist) to
-#           the job summary and, with post_comment, as one PR comment that is
-#           created once and updated on each run;
+#         - one PR comment in the PR-template shape (Description, Type of
+#           Change, How Has This Been Tested?, the ticket's acceptance
+#           criteria, Checklist) to the job summary and, with post_comment,
+#           to the PR: created once, updated on each run, keeping the boxes
+#           the author ticked. Type of Change comes from the PR title prefix
+#           (feat:, fix: ...) or the ticket's type property; with ai_review,
+#           the AI review fills Description, tests (and a type) in later;
 #         - a small notion-ticket-result artifact (status, ticket ID and URL
 #           only: never the title, criteria or text) for CI Result and the AI
 #           review's table.
 #       The AI review reads the ticket itself (llm-review action) to check the
-#       diff against the criteria; this action only links and lists.
+#       diff against the criteria; this action links, lists and lays out.
 # Languages: language-agnostic (reads the PR event and Notion), so js, ts,
 #       python, flutter and unity are all accepted.
 # Needs: node (preinstalled on GitHub-hosted runners); the Notion integration
@@ -72,8 +76,16 @@ inputs:
     description: "Comma or newline separated PR authors whose PRs are not checked (bots that never name a ticket)."
     required: false
     default: 'dependabot[bot],renovate[bot]'
+  type_property:
+    description: "Name of a Select, Multi-select or Status property holding the ticket's type (Bug, Feature, ...): ticks Type of Change when the PR title has no feat:/fix:/docs:/refactor: prefix. Ignored when the database has no such property."
+    required: false
+    default: 'Type'
+  ai_review:
+    description: "'true' when the AI review runs on this PR: the comment then says the AI fills Description and tests in (it updates the comment later)."
+    required: false
+    default: 'false'
   post_comment:
-    description: "'true' posts the ticket as a PR comment. central-ci.yml turns it off when the AI review is on, whose comment carries the ticket instead."
+    description: "'true' posts the ticket comment on the PR; 'false' writes it to the job summary only."
     required: false
     default: 'true'
   github_token:
@@ -89,6 +101,7 @@ runs:
       env:
         REQUIRE_TICKET: ${{ inputs.require_ticket }}
         POST_COMMENT: ${{ inputs.post_comment }}
+        AI_REVIEW: ${{ inputs.ai_review }}
       run: |
         set -euo pipefail
         # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
@@ -100,6 +113,10 @@ runs:
         case "${POST_COMMENT}" in
           true|false) ;;
           *) die "invalid post_comment '${POST_COMMENT}'. Expected 'true' or 'false'." ;;
+        esac
+        case "${AI_REVIEW}" in
+          true|false) ;;
+          *) die "invalid ai_review '${AI_REVIEW}'. Expected 'true' or 'false'." ;;
         esac
         require_cmd node "it reads the ticket from Notion; it is preinstalled on GitHub-hosted runners"
 
@@ -118,6 +135,8 @@ runs:
         NOTION_MAX_TICKET_KB: ${{ inputs.max_ticket_kb }}
         NOTION_TICKET_DETAILS: ${{ inputs.details }}
         NOTION_EXEMPT_AUTHORS: ${{ inputs.exempt_authors }}
+        NOTION_TYPE_PROPERTY: ${{ inputs.type_property }}
+        AI_REVIEW: ${{ inputs.ai_review }}
         POST_COMMENT: ${{ inputs.post_comment }}
         OUTPUT_DIR: ${{ runner.temp }}/notion-ticket/out
         HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}

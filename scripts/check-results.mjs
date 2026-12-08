@@ -466,7 +466,9 @@ export function whyNotPassed(key, result, checks) {
 // its hidden marker and edits it, so each PR keeps one comment per marker.
 // Throws on API failure; callers turn that into a warning, because the same
 // text is always in the job summary too.
-export async function upsertComment(markdown, { marker, repo, prNumber, token, apiUrl = 'https://api.github.com', fetchImpl = globalThis.fetch }) {
+// merge(oldBody, newBody) -> body, optional: combines the existing
+// comment with the new one (keeps the author's ticks) instead of replacing it.
+export async function upsertComment(markdown, { marker, repo, prNumber, token, apiUrl = 'https://api.github.com', fetchImpl = globalThis.fetch, merge = null }) {
   if (!marker) throw new Error('upsertComment needs a marker');
   const headers = {
     authorization: `Bearer ${token}`,
@@ -488,7 +490,7 @@ export async function upsertComment(markdown, { marker, repo, prNumber, token, a
     if (comments.length < 100) break;
   }
   if (existing) {
-    await call('PATCH', `/repos/${repo}/issues/comments/${existing.id}`, { body: markdown });
+    await call('PATCH', `/repos/${repo}/issues/comments/${existing.id}`, { body: merge ? merge(existing.body ?? '', markdown) : markdown });
     return { action: 'updated', id: existing.id };
   }
   const created = await call('POST', `/repos/${repo}/issues/${prNumber}/comments`, { body: markdown });

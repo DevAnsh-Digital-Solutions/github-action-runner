@@ -20,7 +20,9 @@
 //                                         TICKET_FILE. Always exits 0: the
 //                                         review is advisory, so a problem is
 //                                         a warning and the file says why.
-//   node notion-ticket.mjs post <file>    create or update the marked PR comment.
+//   node notion-ticket.mjs post <file>    create or update the marked PR comment
+//                                         (the PR-template comment), keeping
+//                                         the boxes the author ticked.
 //
 // How a PR names its ticket, first match wins:
 //   1. the ticket ID in the PR title          "[TASK-142] Fix login"
@@ -219,6 +221,7 @@ export function propertyText(p) {
     case 'rich_text': return rich(p.rich_text);
     case 'status': return p.status?.name ?? '';
     case 'select': return p.select?.name ?? '';
+    case 'multi_select': return (p.multi_select ?? []).map((o) => o?.name ?? '').filter(Boolean).join(', ');
     case 'unique_id': return p.unique_id?.number == null ? '' : `${p.unique_id.prefix ? `${p.unique_id.prefix}-` : ''}${p.unique_id.number}`;
     default: return '';
   }
@@ -379,6 +382,8 @@ export async function lookupTicket({ client, databaseId, pr, settings }) {
     url: safeUrl(page.url),
     title: clean(propertyText(titleProp), 200),
     ticketStatus: schema.statusProperty ? clean(propertyText(props[schema.statusProperty]), 60) : '',
+    // Optional: a database without this property simply has no ticket type.
+    ticketType: settings.typeProperty && props[settings.typeProperty] ? clean(propertyText(props[settings.typeProperty]), 60) : '',
     criteria: crit.criteria,
     criteriaTotal: crit.total,
     criteriaSource: crit.source,
@@ -414,33 +419,128 @@ export function ticketLink(result, details) {
   return result.url ? `[${label}](${result.url})` : `**${label}**`;
 }
 
-// renderTicketComment(result, {details, required, sha}) -> the ticket PR
-// comment (posted when the AI review is off; the AI comment carries the
-// ticket otherwise).
-export function renderTicketComment(result, { details, required = false, sha } = {}) {
-  const lines = [MARKER];
+// The PR template the ticket comment follows. Type and Checklist wording is
+// the template's own; the ticks are set below.
+export const CHANGE_TYPES = {
+  bug: 'Bug fix (non-breaking change that fixes an issue)',
+  feature: 'New feature (non-breaking change that adds functionality)',
+  breaking: 'Breaking change (fix or feature that would cause existing functionality to not work as expected)',
+  docs: 'Documentation update / Refactoring',
+};
+export const AUTHOR_CHECKLIST = [
+  'My code follows the style guidelines of this project',
+  'I have performed a self-review of my own code',
+  'I have commented my code, particularly in hard-to-understand areas',
+  'I have made corresponding changes to the documentation',
+];
+// Marks a section whose boxes are the author's to tick: a refresh of the
+// comment keeps the ticks there (mergeAuthorTicks) instead of clearing them.
+export const AUTHOR_TICKS = '<!-- author-ticks -->';
+
+// Conventional-commit prefixes in the PR title, and words in the ticket's
+// type, that map to a Type of Change box.
+const TITLE_TYPES = { fix: ['bug'], bugfix: ['bug'], hotfix: ['bug'], feat: ['feature'], feature: ['feature'], docs: ['docs'], doc: ['docs'], refactor: ['docs'] };
+const TICKET_TYPE_WORDS = [[/breaking/i, 'breaking'], [/bug|fix|defect|incident/i, 'bug'], [/feature|story|enhancement|improvement/i, 'feature'], [/doc|refactor|chore|tech[\s-]?debt/i, 'docs']];
+
+// changeTypes(pr, ticketType) -> {types: ['feature', ...], source} from the
+// PR title's prefix ("feat:", "fix(api)!:", after an optional "[TASK-1]"),
+// else from the ticket's type; {types: [], source: ''} when neither says.
+export function changeTypes(pr, ticketType = '') {
+  const m = /^\s*(?:\[[^\]]*\]\s*)?([a-z]+)(?:\([^)]*\))?(!)?:/i.exec(pr?.title ?? '');
+  if (m) {
+    const types = new Set(TITLE_TYPES[m[1].toLowerCase()] ?? []);
+    if (m[2] || /BREAKING[ -]CHANGE/.test(pr?.body ?? '')) types.add('breaking');
+    if (types.size > 0) return { types: [...types], source: `the PR title (\`${m[1].toLowerCase()}${m[2] ?? ''}:\`)` };
+  }
+  const fromTicket = [...new Set(TICKET_TYPE_WORDS.filter(([re]) => re.test(ticketType)).map(([, t]) => t))];
+  if (fromTicket.length > 0) return { types: fromTicket, source: `the ticket's type (${bare(ticketType)})` };
+  return { types: [], source: '' };
+}
+
+// renderTicketComment(result, {details, required, sha, pr, aiReview, ai,
+// aiNote, testsPassed}) -> the ticket PR comment, in the PR-template shape:
+// Description, Type of Change, How Has This Been Tested?, Acceptance
+// criteria, Checklist.
+//   aiReview: the AI review is on, so it fills Description and the tests in
+//             later (the check posts the comment first, with placeholders).
+//   ai:       {summary, tests: [{file, name}], types} from the AI review, or
+//             null. aiNote: why the AI review left them empty (no model call).
+//   testsPassed: the Unit tests check passed on this commit (ticks the tests).
+export function renderTicketComment(result, { details, required = false, sha, pr = null, aiReview = false, ai = null, aiNote = '', testsPassed = false } = {}) {
+  const pending = (what) => (aiNote ? `_Not filled in: ${sanitize(aiNote)}._`
+    : (aiReview ? `_The AI review fills in ${what} once it has run. If it does not run, add it to the PR description._`
+      : `_Not filled in automatically (the AI review is off): add ${what} to the PR description._`));
+  const lines = [MARKER, '## Description', '', ai?.summary ? sanitize(ai.summary) : pending('a summary of the changes'), ''];
+
   if (result.status === 'found') {
-    lines.push(`## 🎫 Ticket ${ticketLink(result, details)}`);
-    if (result.ticketStatus) lines.push('', `**Status in Notion:** ${bare(result.ticketStatus)}`);
+    lines.push(`Fixes ${ticketLink(result, details)}${result.ticketStatus && details === 'full' ? ` · Notion status: ${bare(result.ticketStatus)}` : ''}`);
+  } else if (result.status === 'error') {
+    lines.push(`⚠️ **Could not read the ticket:** ${sanitize(result.reason)}`);
+  } else {
+    lines.push(`${required ? '❌' : '⚠️'} **No linked ticket:** ${sanitize(result.reason)}`);
+    if (required) lines.push('', 'This repository requires a ticket: the **Notion Ticket** check fails until the PR names one. Edit the PR title (or push again) to re-run it.');
+  }
+
+  const fixed = changeTypes(pr, result.ticketType ?? '');
+  const type = fixed.types.length > 0 ? fixed : { types: ai?.types ?? [], source: ai?.types?.length ? 'the AI review (a suggestion)' : '' };
+  lines.push('', '## Type of Change');
+  if (type.types.length === 0) lines.push(AUTHOR_TICKS);
+  lines.push('');
+  for (const [key, label] of Object.entries(CHANGE_TYPES)) lines.push(`- [${type.types.includes(key) ? 'x' : ' '}] ${label}`);
+  lines.push('', type.source ? `<sub>Ticked from ${type.source}.</sub>` : '<sub>Nothing in the PR title or the ticket says which: tick the one that applies.</sub>');
+
+  lines.push('', '## How Has This Been Tested?', '');
+  if (ai && ai.tests.length > 0) {
+    for (const t of ai.tests) lines.push(`- [${testsPassed ? 'x' : ' '}] ${t.file ? `\`${bare(t.file)}\` — ` : ''}${sanitize(t.name)}`);
+    lines.push('', `<sub>Tests in this PR's changes, listed by the AI review. ${testsPassed ? 'Ticked because the Unit tests check passed on this commit.' : 'Not ticked: the Unit tests check did not pass, or did not run.'}</sub>`);
+  } else if (ai) {
+    lines.push("_The AI review found no added or changed tests in this PR's changes._");
+  } else {
+    lines.push(pending('the tests'));
+  }
+
+  if (result.status === 'found') {
     if (details === 'link') {
-      lines.push('', `_${result.criteriaTotal} acceptance criteria. The ticket's content is not shown because this repository is public (\`notion_ticket_details\`)._`);
+      lines.push('', `## Acceptance criteria (${result.criteriaTotal})`, '', "_Not shown because this repository is public (`notion_ticket_details`): see the ticket._");
     } else if (result.criteria.length > 0) {
-      lines.push('', `### Acceptance criteria (${result.criteriaTotal})`, '');
+      lines.push('', `## Acceptance criteria (${result.criteriaTotal})`, '');
       for (const c of result.criteria) lines.push(`- [${c.checked ? 'x' : ' '}] ${sanitize(c.text)}`);
       if (result.criteriaTotal > result.criteria.length) lines.push(`- …and ${result.criteriaTotal - result.criteria.length} more in the ticket`);
-      lines.push('', '_Tick each box once this PR covers it._');
+      lines.push('', aiReview || ai ? '<sub>Ticks come from Notion. The AI review judges each criterion against the code in its own comment.</sub>' : '<sub>Ticks come from Notion.</sub>');
     } else {
-      lines.push('', '_No acceptance criteria found in the ticket. Add an "Acceptance criteria" heading with a list under it, or to-do items, to get a checklist here._');
+      lines.push('', '## Acceptance criteria', '', '_None found in the ticket. Add an "Acceptance criteria" heading with a list under it, or to-do items, to list them here._');
     }
-  } else if (result.status === 'skipped') {
-    lines.push('## 🎫 Ticket check skipped', '', `_${sanitize(result.reason)}_`);
-  } else {
-    const head = result.status === 'error' ? '⚠️ Could not read the ticket' : (required ? '❌ No linked ticket' : '⚠️ No linked ticket');
-    lines.push(`## 🎫 ${head}`, '', sanitize(result.reason));
-    if (required && result.status !== 'error') lines.push('', 'This repository requires a ticket: the **Notion Ticket** check fails until the PR names one. Edit the PR title (or push again) to re-run it.');
   }
-  lines.push('', '---', `<sub>From Notion${sha ? ` · commit \`${String(sha).slice(0, 7)}\`` : ''} · a new push refreshes this comment.</sub>`);
+
+  lines.push('', '## Checklist', AUTHOR_TICKS, '');
+  for (const item of AUTHOR_CHECKLIST) lines.push(`- [ ] ${item}`);
+  lines.push('', '---', `<sub>From Notion${ai ? ' and the AI review' : ''}${sha ? ` · commit \`${String(sha).slice(0, 7)}\`` : ''} · refreshed on each push; your ticks under Checklist (and Type of Change, when left to you) are kept.</sub>`);
   return lines.join('\n');
+}
+
+// mergeAuthorTicks(oldBody, newBody) -> newBody with the boxes the author
+// ticked in oldBody ticked again, in sections marked AUTHOR_TICKS only (the
+// same heading and the same item text). Everything else is the bot's.
+export function mergeAuthorTicks(oldBody, newBody) {
+  if (!oldBody) return newBody;
+  const walk = (body, fn) => {
+    let heading = '';
+    let author = false;
+    return body.split('\n').map((line) => {
+      if (line.startsWith('## ')) { heading = line; author = false; } else if (line.trim() === AUTHOR_TICKS) author = true;
+      return fn(line, heading, author);
+    });
+  };
+  const ticked = new Set();
+  walk(oldBody, (line, heading, author) => {
+    const m = /^- \[[xX]\] (.*)$/.exec(line);
+    if (author && m) ticked.add(`${heading}\n${m[1].trim()}`);
+    return line;
+  });
+  return walk(newBody, (line, heading, author) => {
+    const m = /^- \[ \] (.*)$/.exec(line);
+    return author && m && ticked.has(`${heading}\n${m[1].trim()}`) ? `- [x] ${m[1]}` : line;
+  }).join('\n');
 }
 
 // ---------------------------------------------------------------------------
@@ -472,6 +572,7 @@ function settingsFromEnv() {
     idProperty: (process.env.NOTION_ID_PROPERTY ?? '').trim(),
     idPrefix: prefix,
     statusProperty: (process.env.NOTION_STATUS_PROPERTY ?? '').trim(),
+    typeProperty: (process.env.NOTION_TYPE_PROPERTY ?? '').trim(),
     criteriaHeading: (process.env.NOTION_CRITERIA_HEADING ?? '').trim(),
     maxCriteria: intEnv('NOTION_MAX_CRITERIA'),
     maxBytes: intEnv('NOTION_MAX_TICKET_KB') * 1024,
@@ -548,11 +649,14 @@ async function runCheck() {
 
   mkdirSync(outDir, { recursive: true });
   writeFileSync(join(outDir, 'ticket-result.json'), JSON.stringify(publicResult(result, { required }), null, 2));
-  const markdown = renderTicketComment(result, { details, required, sha: process.env.HEAD_SHA });
+  const aiReview = boolEnv('AI_REVIEW');
+  const markdown = renderTicketComment(result, { details, required, sha: process.env.HEAD_SHA, pr, aiReview });
   writeFileSync(join(outDir, 'ticket-comment.md'), markdown);
   if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `${markdown.replace(MARKER, '').trim()}\n`);
-  // A comment only for a real PR; never for push or nightly runs.
-  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `comment=${postComment && Boolean(pr)}\n`);
+  // A comment only for a real PR that was checked: never for push or nightly
+  // runs, and not for a skipped PR (an exempt bot, or a fork that gets no
+  // token to comment with).
+  if (process.env.GITHUB_OUTPUT) appendFileSync(process.env.GITHUB_OUTPUT, `comment=${postComment && Boolean(pr) && result.status !== 'skipped'}\n`);
 
   // Exit code: a setup problem always fails (it will not fix itself). A
   // missing ticket and a Notion outage fail only when a ticket is required;
@@ -590,7 +694,8 @@ async function runPost(file) {
   const token = process.env.GITHUB_TOKEN;
   if (!repo || !/^\d+$/.test(prNumber ?? '') || !token) fail('post needs GITHUB_REPOSITORY, PR_NUMBER (digits) and GITHUB_TOKEN');
   try {
-    const r = await upsertComment(readFileSync(file, 'utf8'), { marker: MARKER, repo, prNumber, token, apiUrl: process.env.GITHUB_API_URL || 'https://api.github.com' });
+    // mergeAuthorTicks: a refresh keeps the boxes the author ticked.
+    const r = await upsertComment(readFileSync(file, 'utf8'), { marker: MARKER, repo, prNumber, token, apiUrl: process.env.GITHUB_API_URL || 'https://api.github.com', merge: mergeAuthorTicks });
     console.log(`PR comment ${r.action} (id ${r.id}).`);
   } catch (e) {
     // The same text is in the job summary, so this is a warning.

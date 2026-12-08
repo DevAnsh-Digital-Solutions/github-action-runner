@@ -20,7 +20,9 @@
 //            ticket check is on, the linked ticket (TICKET_FILE, written by
 //            notion-ticket.mjs fetch), asks the model for a structured review
 //            (with each acceptance criterion judged against the diff), and writes
-//            llm-review.md (+ llm-review.json) to LLM_OUTPUT_DIR.
+//            llm-review.md (+ llm-review.json) to LLM_OUTPUT_DIR. With the
+//            ticket check on, it also writes ticket-comment.md: the
+//            PR-template comment with the AI's Description, tests and type.
 // post       Creates or updates the single marked PR comment from a file.
 //
 // The model only ever sees data: PR content is fenced inside a random
@@ -46,7 +48,7 @@ import { callModel, checkToken, resolveConfig, scrub } from './llm-client.mjs';
 import {
   CHECK_KEYS, CHECK_TITLES, ENV_PREFIX, HIDDEN_WHEN_OFF, STATE_ICON, UNNEEDED_TEXT, blockingStatuses, cell, checkStatuses, isUnneeded, loadChecks, sanitize, upsertComment,
 } from './check-results.mjs';
-import { ticketLink } from './notion-ticket.mjs';
+import { CHANGE_TYPES, prFromEvent, renderTicketComment, ticketLink } from './notion-ticket.mjs';
 
 // Re-exported so existing callers and tests keep importing them from here.
 export {
@@ -235,6 +237,14 @@ const TICKET_SCHEMA_EXAMPLE = {
   items: [],
 };
 
+// What the model writes for the PR-template comment (the ticket check's
+// comment): asked for only when that check is on.
+const PR_NOTES_EXAMPLE = {
+  summary: '2-4 plain sentences: what this PR changes and why',
+  tests: [{ file: 'tests/path/as/shown', name: 'what this test checks' }],
+  type: ['bug|feature|breaking|docs'],
+};
+
 // ticketForModel(ticket) -> the ticket facts the model gets: ID, title,
 // status, the numbered criteria and the page text. Untrusted, like the diff.
 export function ticketForModel(ticket) {
@@ -250,9 +260,23 @@ export function ticketForModel(ticket) {
 
 // buildPrompt({language, checks, diff, maxFindings, ticket, nonce}) -> {system, user}
 // ticket: a found Notion ticket (notion-ticket.mjs lookupTicket) or null.
-export function buildPrompt({ language, checks, diff, maxFindings, ticket = null, nonce = randomBytes(8).toString('hex') }) {
+// prNotes: also ask for "pr" (the PR-template comment's Description, tests
+// and type). hideTicket: the ticket's text must not appear outside section 6
+// (a public repo; section 6 is then shown without its notes).
+export function buildPrompt({ language, checks, diff, maxFindings, ticket = null, prNotes = false, hideTicket = false, nonce = randomBytes(8).toString('hex') }) {
   const boundary = `UNTRUSTED-${nonce}`;
-  const schema = ticket ? { ...SCHEMA_EXAMPLE, sections: { ...SCHEMA_EXAMPLE.sections, ticket: TICKET_SCHEMA_EXAMPLE } } : SCHEMA_EXAMPLE;
+  const withTicket = ticket ? { ...SCHEMA_EXAMPLE, sections: { ...SCHEMA_EXAMPLE.sections, ticket: TICKET_SCHEMA_EXAMPLE } } : SCHEMA_EXAMPLE;
+  const schema = prNotes ? { ...withTicket, pr: PR_NOTES_EXAMPLE } : withTicket;
+  const prRules = prNotes ? [
+    '',
+    'Also fill "pr", shown to reviewers as the PR description:',
+    `- "summary": 2-4 plain sentences on what the PR changes and why${ticket && !hideTicket ? ' (the linked ticket gives the why)' : ''}.`,
+    '- "tests": every test added or changed in the diff (file as shown, and what it checks); [] when the diff has none. Never invent tests.',
+    '- "type": which apply: bug (fixes an issue), feature (adds functionality), breaking (changes behaviour existing callers rely on),',
+    '  docs (documentation or refactoring only).',
+  ] : [];
+  const hideRule = ticket && hideTicket
+    ? ['- The ticket\'s text is confidential: never quote or paraphrase it in "summary", "pr" or any section other than "ticket".'] : [];
   const ticketRules = ticket ? [
     '6. ticket: compare the diff with the linked ticket (its acceptance criteria and description). Return one "criteria" entry per numbered',
     `   acceptance criterion (n = 1 to ${ticket.criteria.length}) with status met, partial, missing or unclear, and a one-sentence note naming`,
@@ -278,8 +302,10 @@ export function buildPrompt({ language, checks, diff, maxFindings, ticket = null
     '   fix it, without inventing details about the code). Also flag any credential you see in the diff that the scan did not report.',
     '5. code: review the diff itself for bugs, security problems, error handling, edge cases, performance and maintainability.',
     ...ticketRules,
+    ...prRules,
     '',
     'Rules:',
+    ...hideRule,
     '- Only cite a file and line that appear in the data. Never invent files, lines, tests or results. If information is missing, say so.',
     `- At most ${maxFindings} items in total across all sections; keep the most important. Skip nitpicks and style opinions the linter already covers.`,
     '- Every problem or concern you mention in an "assessment" must also be an item in that section\'s "items". Never describe a concern',
@@ -353,12 +379,26 @@ export function validateCriteria(list, count) {
   return [...out.values()].sort((a, b) => a.n - b.n);
 }
 
+// validatePrNotes(p) -> {summary, tests: [{file, name}], types}: the model's
+// "pr" object, cleaned; unknown types and nameless tests are dropped.
+export function validatePrNotes(p) {
+  const o = p && typeof p === 'object' && !Array.isArray(p) ? p : {};
+  return {
+    summary: cleanString(o.summary, 800),
+    tests: (Array.isArray(o.tests) ? o.tests : [])
+      .map((t) => ({ file: cleanString(t?.file, 300), name: cleanString(t?.name, 200) }))
+      .filter((t) => t.name).slice(0, 20),
+    types: [...new Set((Array.isArray(o.type) ? o.type : []).map((t) => String(t).toLowerCase()))].filter((t) => Object.hasOwn(CHANGE_TYPES, t)),
+  };
+}
+
 // validateReview(obj, {maxFindings, ticketCriteria}) -> {summary, sections:{lint,tests,coverage,security,code,ticket}}
 // Throws if the object is not recognizably a review. Unknown/invalid items are
 // dropped rather than rendered. ticketCriteria: how many acceptance criteria
 // the model was given, or null when no ticket was given (then anything the
 // model wrote under "ticket" is ignored).
-export function validateReview(obj, { maxFindings, ticketCriteria = null }) {
+// prNotes: "pr" was asked for; the result then carries pr (validatePrNotes).
+export function validateReview(obj, { maxFindings, ticketCriteria = null, prNotes = false }) {
   if (!obj || typeof obj !== 'object' || Array.isArray(obj) || !obj.sections || typeof obj.sections !== 'object') {
     throw new Error('the reply is missing the "sections" object');
   }
@@ -393,7 +433,9 @@ export function validateReview(obj, { maxFindings, ticketCriteria = null }) {
     sections[c.key].items.push(c);
     kept += 1;
   }
-  return { summary: cleanString(obj.summary, 800), sections };
+  const out = { summary: cleanString(obj.summary, 800), sections };
+  if (prNotes) out.pr = validatePrNotes(obj.pr);
+  return out;
 }
 
 // ---------------------------------------------------------------------------
@@ -709,6 +751,36 @@ function loadTicket(file) {
   }
 }
 
+// readPr() -> the PR from the event file, or null (not a PR, or no file).
+function readPr() {
+  const path = process.env.GITHUB_EVENT_PATH;
+  if (!path || !existsSync(path)) return null;
+  try {
+    return prFromEvent(JSON.parse(readFileSync(path, 'utf8')));
+  } catch {
+    return null;
+  }
+}
+
+// writeTicketComment(outDir, {ticket, checks, ai, aiNote, sha}) writes the
+// PR-template comment (ticket-comment.md) with what the AI review adds, for
+// the action to post over the one the ticket check posted. Nothing is written
+// when the ticket check is off or skipped this PR (it posted no comment).
+function writeTicketComment(outDir, { ticket, checks, ai = null, aiNote = '', sha }) {
+  if (!ticket || ticket.status === 'skipped') return;
+  const markdown = renderTicketComment(ticket, {
+    details: ticket.details ?? 'link',
+    required: Boolean(checks.ticket?.data?.required),
+    sha,
+    pr: readPr(),
+    aiReview: true,
+    ai,
+    aiNote,
+    testsPassed: checkStatuses(checks).tests?.state === 'pass',
+  });
+  writeFileSync(join(outDir, 'ticket-comment.md'), markdown);
+}
+
 async function runReview() {
   const config = configFromEnv();
   if (!config.token) fail('AI_TOKEN is not set (the preflight job should have caught this).');
@@ -767,6 +839,7 @@ async function runReview() {
     const markdown = renderNothingToReview({ checks, diff, meta, enabled, unneeded, reason: noCall, ticket });
     writeFileSync(join(outDir, 'llm-review.md'), markdown);
     writeFileSync(join(outDir, 'llm-review.json'), JSON.stringify({ skipped: noCall, files: noCall === 'excluded' ? diff.excludedFiles : diff.files }, null, 2));
+    writeTicketComment(outDir, { ticket, checks, aiNote: `no AI summary (model ${NO_CALL_REASONS[noCall].model})`, sha: meta.sha });
     console.log(`::notice::AI review skipped the model call (${noCall}): ${diff.files.length} changed file(s).`);
     if (process.env.GITHUB_STEP_SUMMARY) appendFileSync(process.env.GITHUB_STEP_SUMMARY, `### AI review: no model call (${noCall})
 `);
@@ -782,7 +855,9 @@ async function runReview() {
     : { jobResult: c.jobResult || 'unknown', ...(c.data ?? { output: 'not available' }) }]));
 
   const found = ticket?.status === 'found' ? ticket : null;
-  const built = buildPrompt({ language: process.env.LANGUAGE ?? 'unknown', checks: factsForModel, diff, maxFindings, ticket: found });
+  // The PR-template comment exists whenever the ticket check posted one.
+  const prNotes = Boolean(ticket) && ticket.status !== 'skipped';
+  const built = buildPrompt({ language: process.env.LANGUAGE ?? 'unknown', checks: factsForModel, diff, maxFindings, ticket: found, prNotes, hideTicket: found?.details === 'link' });
   // Mask well-known credential formats in everything the model receives
   // (diff and check results), including what the secret scan missed.
   const masked = redactSecrets(built.user);
@@ -803,7 +878,7 @@ async function runReview() {
       return fail(`LLM request failed: ${scrub(e.message, config.token)}`);
     }
     try {
-      review = validateReview(extractJson(reply), { maxFindings, ticketCriteria: found ? found.criteria.length : null });
+      review = validateReview(extractJson(reply), { maxFindings, ticketCriteria: found ? found.criteria.length : null, prNotes });
       break;
     } catch (e) {
       lastProblem = e.message;
@@ -814,6 +889,7 @@ async function runReview() {
   const markdown = renderMarkdown({ review, checks, diff, meta, enabled, unneeded, ticket });
   writeFileSync(join(outDir, 'llm-review.md'), markdown);
   writeFileSync(join(outDir, 'llm-review.json'), JSON.stringify({ review: publicReview(review, ticket), checks: factsForModel }, null, 2));
+  if (prNotes) writeTicketComment(outDir, { ticket, checks, ai: review.pr, sha: meta.sha });
   console.log(`Review written to ${join(outDir, 'llm-review.md')} (${markdown.length} characters).`);
 }
 

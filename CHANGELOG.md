@@ -6,6 +6,29 @@ tag `v1` points at the latest `v1.x.y` (see
 
 ---
 
+## v2.1.0-rc.1 — ticket comment in the PR-template shape (test version)
+
+Found while validating `v2.0.0` on python-private #30: with the AI review on,
+the ticket had no comment of its own. Now there are always two comments.
+
+- **The ticket comment** is always posted when `enable_notion_ticket` is on
+  (it was skipped with the AI review on) and follows the PR template:
+  Description, `Fixes <ticket>`, Type of Change, How Has This Been Tested?,
+  the ticket's acceptance criteria, and the author Checklist.
+- **Type of Change** is ticked from the PR title's conventional-commit prefix,
+  else from the ticket's type (new `notion_type_property`, default `Type`,
+  optional), else from the AI's suggestion.
+- **The AI review fills in** the Description and the tests it finds in the
+  diff (ticked when Unit tests passed), as a new `pr` object in the model's
+  reply, and updates the ticket comment. On a public repo the model is told
+  to keep the ticket's text out of them.
+- **Ticks are kept.** A refresh keeps the boxes the author ticked under
+  Checklist (and Type of Change when it was left to them).
+- A skipped PR (exempt bot, fork without the secret) gets no ticket comment.
+- Section 6 of the AI review comment is unchanged.
+
+---
+
 ## v2.0.0 — Notion ticket link (2026-12-07)
 
 Additive and **off by default**: a new `enable_notion_ticket` flag, its

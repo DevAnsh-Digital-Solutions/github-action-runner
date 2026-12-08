@@ -16,6 +16,7 @@ import {
   splitDiff,
   prepareDiff,
   buildPrompt,
+  validatePrNotes,
   extractJson,
   validateReview,
   sanitize,
@@ -36,7 +37,7 @@ import {
   validateCriteria,
   publicReview,
 } from '../scripts/llm-review.mjs';
-import { mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -815,7 +816,7 @@ test('renderMarkdown: the AI model line counts withheld files and masked values'
 const SCRIPT = fileURLToPath(new URL('../scripts/llm-review.mjs', import.meta.url));
 const REPLY = JSON.stringify({ choices: [{ message: { content: JSON.stringify(good({})) } }] });
 
-async function runReviewCli({ diff, sarif, secretResult = 'failure', secretsEnabled = 'true', ticket = null, reply = REPLY }) {
+async function runReviewCli({ diff, sarif, secretResult = 'failure', secretsEnabled = 'true', ticket = null, reply = REPLY, event = null }) {
   const bodies = [];
   const server = createServer((req, res) => {
     let body = '';
@@ -844,6 +845,10 @@ async function runReviewCli({ diff, sarif, secretResult = 'failure', secretsEnab
     writeFileSync(join(dir, 'ticket.json'), JSON.stringify(ticket));
     Object.assign(env, { TICKET_FILE: join(dir, 'ticket.json'), NOTION_TICKET_ENABLED: 'true', NOTION_TICKET_RESULT: 'success' });
   }
+  if (event) {
+    writeFileSync(join(dir, 'event.json'), JSON.stringify(event));
+    env.GITHUB_EVENT_PATH = join(dir, 'event.json');
+  }
   const child = spawn(process.execPath, [SCRIPT, 'review'], { env });
   let out = '';
   child.stdout.on('data', (c) => { out += c; });
@@ -851,7 +856,9 @@ async function runReviewCli({ diff, sarif, secretResult = 'failure', secretsEnab
   const code = await new Promise((r) => child.on('close', r));
   server.close();
   const md = readFileSync(join(dir, 'out', 'llm-review.md'), 'utf8');
-  return { code, out, bodies, md };
+  const commentFile = join(dir, 'out', 'ticket-comment.md');
+  const ticketComment = existsSync(commentFile) ? readFileSync(commentFile, 'utf8') : null;
+  return { code, out, bodies, md, ticketComment };
 }
 
 const SCAN_FINDS_SETTINGS = JSON.stringify({ version: '2.1.0', runs: [{ results: [{
@@ -1008,6 +1015,55 @@ test('review CLI: the ticket reaches the model and its verdicts reach the commen
   assert.match(r.bodies[0], /Linked ticket from Notion/);
   assert.match(r.bodies[0], /Error shown on bad password/);
   assert.match(r.md, /- ❌ \*\*Missing\*\* — Error shown on bad password/);
+});
+
+test('buildPrompt: "pr" notes only when asked; a public ticket must stay out of them', () => {
+  const plain = buildPrompt({ language: 'ts', checks: {}, diff: diffFixture(), maxFindings: 5, ticket: TICKET, nonce: 'n' });
+  assert.doesNotMatch(plain.system, /"pr"/);
+  const p = buildPrompt({ language: 'ts', checks: {}, diff: diffFixture(), maxFindings: 5, ticket: TICKET, prNotes: true, nonce: 'n' });
+  assert.match(p.system, /Also fill "pr"/);
+  assert.match(p.system, /the linked ticket gives the why/);
+  assert.doesNotMatch(p.system, /confidential/);
+  const hidden = buildPrompt({ language: 'ts', checks: {}, diff: diffFixture(), maxFindings: 5, ticket: TICKET, prNotes: true, hideTicket: true, nonce: 'n' });
+  assert.match(hidden.system, /ticket's text is confidential/);
+  assert.doesNotMatch(hidden.system, /gives the why/);
+  // No ticket found, but the template comment still wants a summary.
+  const noTicket = buildPrompt({ language: 'ts', checks: {}, diff: diffFixture(), maxFindings: 5, prNotes: true, nonce: 'n' });
+  assert.match(noTicket.system, /Review all five areas[\s\S]*Also fill "pr"/);
+});
+
+test('validatePrNotes / validateReview: pr is cleaned and only kept when asked', () => {
+  const pr = validatePrNotes({ summary: ' Adds x. ', tests: [{ file: 'tests/a.py', name: 'checks a' }, { file: 'b' }, 'junk'], type: ['Feature', 'feature', 'chore', 'breaking'] });
+  assert.deepEqual(pr, { summary: 'Adds x.', tests: [{ file: 'tests/a.py', name: 'checks a' }], types: ['feature', 'breaking'] });
+  assert.deepEqual(validatePrNotes(undefined), { summary: '', tests: [], types: [] });
+  const obj = { ...good(), pr: { summary: 's', tests: [], type: ['bug'] } };
+  assert.equal(validateReview(obj, { maxFindings: 5 }).pr, undefined);
+  assert.deepEqual(validateReview(obj, { maxFindings: 5, prNotes: true }).pr, { summary: 's', tests: [], types: ['bug'] });
+});
+
+test('review CLI: writes the PR-template comment with the AI summary, tests and type', async () => {
+  const body = { ...ticketReview(), pr: { summary: 'Fixes the Safari login.', tests: [{ file: 'tests/b.test.ts', name: 'logs in on Safari' }], type: ['bug'] } };
+  const reply = JSON.stringify({ choices: [{ message: { content: JSON.stringify(body) } }] });
+  const event = { pull_request: { title: '[TASK-142] Safari login', body: '', number: 3, user: { login: 'dev' }, head: { ref: 'x', repo: { full_name: 'o/r' } }, base: { repo: { full_name: 'o/r' } } }, repository: { visibility: 'private' } };
+  const r = await runReviewCli({ diff: DIFF, sarif: SCAN_CLEAN, secretResult: 'success', ticket: TICKET, reply, event });
+  assert.equal(r.code, 0, r.out);
+  assert.match(r.bodies[0], /Also fill \\"pr\\"/);
+  assert.match(r.ticketComment, /## Description\n\nFixes the Safari login\./);
+  assert.match(r.ticketComment, /Fixes \[TASK-142 — Fix login on Safari\]/);
+  assert.match(r.ticketComment, /- \[x\] Bug fix[\s\S]*AI review \(a suggestion\)/);
+  // Unit tests are off in this fixture, so the listed test is not ticked.
+  assert.match(r.ticketComment, /- \[ \] `tests\/b\.test\.ts` — logs in on Safari/);
+  assert.match(r.ticketComment, /## Acceptance criteria \(3\)/);
+});
+
+test('review CLI: no template comment when the ticket check is off or skipped the PR', async () => {
+  const off = await runReviewCli({ diff: DIFF, sarif: SCAN_CLEAN, secretResult: 'success' });
+  assert.equal(off.ticketComment, null);
+  assert.doesNotMatch(off.bodies[0], /Also fill/);
+  const skipped = await runReviewCli({ diff: DIFF, sarif: SCAN_CLEAN, secretResult: 'success', ticket: { status: 'skipped', reason: 'bot' } });
+  assert.equal(skipped.ticketComment, null);
+  const missing = await runReviewCli({ diff: DIFF, sarif: SCAN_CLEAN, secretResult: 'success', ticket: { status: 'no-ref', reason: 'no ticket found in the PR' } });
+  assert.match(missing.ticketComment, /No linked ticket/);
 });
 
 test('review CLI: an unreadable ticket file is a warning and the review goes on', async () => {

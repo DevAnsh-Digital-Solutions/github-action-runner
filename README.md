@@ -834,20 +834,55 @@ a heading containing *Acceptance criteria* in the ticket. Change the heading
 with `notion_criteria_heading`. A ticket with no such heading uses its to-do
 items instead.
 
-**What you get on the PR.** With the AI review **off**, one comment:
+**What you get on the PR: two comments.**
+
+**1. The ticket comment**, laid out like a PR template. It comes first, is
+edited on each push, and keeps the boxes you tick under *Checklist* (and
+under *Type of Change* when the bot left that to you):
 
 ```text
-🎫 Ticket TASK-142 — Fix login on Safari          (links to Notion)
-Status in Notion: In progress
-Acceptance criteria (3)
-- [x] Login works on Safari 17
-- [ ] Error message shown on a bad password
-- [ ] Session survives a page reload
+## Description
+Adds slugify() to turn titles into URL slugs, as TASK-1 asks.   ← AI review
+Fixes TASK-1 — Add slugify for URL slugs · Notion status: In progress
+
+## Type of Change
+- [ ] Bug fix (non-breaking change that fixes an issue)
+- [x] New feature (non-breaking change that adds functionality)
+- [ ] Breaking change (…)
+- [ ] Documentation update / Refactoring
+Ticked from the PR title (`feat:`)
+
+## How Has This Been Tested?
+- [x] tests/test_basic.py — slugify lowercases and hyphenates   ← AI review
+Ticked because the Unit tests check passed on this commit.
+
+## Acceptance criteria (4)
+- [ ] Converts text to lowercase and replaces spaces with hyphens
+- …                                                   (ticks come from Notion)
+
+## Checklist
+- [ ] My code follows the style guidelines of this project
+- [ ] I have performed a self-review of my own code
+- [ ] I have commented my code, particularly in hard-to-understand areas
+- [ ] I have made corresponding changes to the documentation
 ```
 
-With the AI review **on**, there is no separate comment: the AI review comment
-gets a ticket line and a sixth section that judges each criterion from the
-code:
+| Part | Filled in from |
+|---|---|
+| Description | the AI review (with it off: left for the PR description) |
+| Fixes | the Notion ticket: its ID, link and status |
+| Type of Change | the PR title prefix (`feat:` → New feature, `fix:` → Bug fix, `docs:`/`refactor:` → Documentation, `!:` or `BREAKING CHANGE` → Breaking), else the ticket's **Type** property (`notion_type_property`), else the AI's suggestion, else left for you |
+| How Has This Been Tested? | the tests the AI review finds in the diff, ticked when **Unit tests** passed (with it off: left for the PR description) |
+| Acceptance criteria | the ticket, with Notion's own ticks |
+| Checklist | always left for you |
+
+The Notion Ticket job posts it straight away. When the AI review is on, the
+review job fills in the Description and tests a few minutes later. If the AI
+review doesn't run, the placeholders stay. Ticking boxes in a bot comment
+needs write access to the repo.
+
+**2. The AI review comment** (with the AI review on) gets a ticket line and a
+sixth section that judges each criterion from the code:
 
 ```text
 Ticket: TASK-142 — Fix login on Safari · Notion status: In progress · 1 of 3 acceptance criteria met (AI)
@@ -1001,7 +1036,8 @@ Everything goes under `with:` in your `ci.yml`.
 | `notion_max_criteria` | `20` | Most criteria listed and judged |
 | `notion_max_ticket_kb` | `16` | Most ticket text read (and sent to the AI) |
 | `notion_ticket_details` | `auto` | `full`, `link` (ID and link only) or `auto` (`link` on public repos) |
-| `notion_exempt_authors` | `dependabot[bot],renovate[bot]` | PR authors that are not checked |
+| `notion_exempt_authors` | `dependabot[bot],renovate[bot]` | PR authors that are not checked (and get no ticket comment) |
+| `notion_type_property` | `Type` | Select / Multi-select / Status property with the ticket's type (Bug, Feature …), for Type of Change. Optional |
 
 **Secrets:** `ai_token` — only needed for the AI review. `notion_token` — only
 needed for the Notion ticket.
@@ -1242,6 +1278,7 @@ jobs:
 |---|---|
 | `@v1` | **Recommended.** Always the latest `v1.x.y`; you get fixes automatically. |
 | `@v2.0.0` | Adds the Notion ticket check (opt-in). Not yet validated on a consumer repo; `v1` does not include it. |
+| `@v2.1.0-rc.1` | Test version: the ticket comment in the PR-template shape. Not validated yet. |
 | `@v1.5.0` | You want nothing to change until you update it yourself (latest `v1` release). |
 | `@v1.4.1` | Previous release; no SAST. |
 | `@v1.4.0` | Don't: its docs-only skip list skips code and test data, and its AI review sends committed secrets to the provider. Fixed in `v1.4.1`. |
