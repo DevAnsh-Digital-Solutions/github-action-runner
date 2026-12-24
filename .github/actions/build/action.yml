@@ -1,0 +1,318 @@
+# .github/actions/build/action.yml
+#
+# What: Builds the project the way it ships, to catch code that passes the
+#       tests but does not compile or package (a broken bundler config, a
+#       file the tests never import, a missing package-data entry, a
+#       platform-only API). Nothing is published or uploaded except a short
+#       result: $GITHUB_STEP_SUMMARY gets the verdict (and, on failure, the
+#       end of the build log), and the "build-results" artifact carries it
+#       to the CI Result job and the AI review.
+#       js/ts:   the project's own `build` script (npm/pnpm/yarn run build,
+#                by lockfile).
+#       python:  `pip wheel --no-deps .`: builds the wheel with the
+#                project's declared build backend (pyproject.toml/setup.py).
+#       flutter: `flutter build apk --debug` when the project has android/,
+#                else `flutter build web` when it has web/
+#                (`flutter_build_target` picks one explicitly).
+#       unity:   a player build with game-ci/unity-builder, in Docker, for
+#                `unity_build_target` (default StandaloneLinux64). Needs the
+#                same Unity license secrets as the unit-test action.
+#       `build_command` replaces the default for js/ts/python/flutter.
+# Languages: js, ts, python, flutter, unity. Any other `language` value
+#        hard-fails with the supported list.
+# Needs: the setup action run first in the same job. js/ts: a "build" script
+#        in package.json. python: pyproject.toml or setup.py, and network
+#        access to the package index (pip fetches the build backend).
+#        flutter: an android/ or web/ folder (apk: the Android SDK and Java
+#        17 preinstalled on GitHub-hosted Ubuntu runners). unity: Docker and
+#        unity_email + unity_password with unity_license or unity_serial.
+# Exits non-zero on: an unsupported `language`, an invalid input, nothing to
+#        build (no build script / no package metadata / no platform folder),
+#        missing Unity license secrets, or the build failing.
+name: Build Check
+description: Builds the project (build script, wheel, Flutter app or Unity player) and fails if it does not build.
+
+inputs:
+  language:
+    description: "Language to build: js, ts, python, flutter or unity."
+    required: true
+  working_dir:
+    description: "Directory containing the project, relative to repo root."
+    required: false
+    default: '.'
+  build_command:
+    description: "js/ts/python/flutter: a command to run instead of the default build. Empty uses the default."
+    required: false
+    default: ''
+  flutter_build_target:
+    description: "flutter only: auto (apk when android/ exists, else web when web/ exists), apk, appbundle or web."
+    required: false
+    default: 'auto'
+  unity_build_target:
+    description: "unity only: the Unity build target, e.g. StandaloneLinux64 (default), StandaloneWindows64, WebGL, Android."
+    required: false
+    default: 'StandaloneLinux64'
+  cache:
+    description: "unity only: 'true' (default) restores and saves the project's Library/ folder between runs."
+    required: false
+    default: 'true'
+  unity_license:
+    description: "unity only: contents of the Unity license file (.ulf), for a Personal license. Pass a secret."
+    required: false
+    default: ''
+  unity_serial:
+    description: "unity only: Unity serial number, for a Plus/Pro license. Pass a secret."
+    required: false
+    default: ''
+  unity_email:
+    description: "unity only: email of the Unity account. Pass a secret."
+    required: false
+    default: ''
+  unity_password:
+    description: "unity only: password of the Unity account. Pass a secret."
+    required: false
+    default: ''
+
+runs:
+  using: composite
+  steps:
+    - name: Validate inputs
+      shell: bash
+      env:
+        LANGUAGE: ${{ inputs.language }}
+        FLUTTER_BUILD_TARGET: ${{ inputs.flutter_build_target }}
+        UNITY_BUILD_TARGET: ${{ inputs.unity_build_target }}
+        CACHE: ${{ inputs.cache }}
+        UNITY_LICENSE: ${{ inputs.unity_license }}
+        UNITY_SERIAL: ${{ inputs.unity_serial }}
+        UNITY_EMAIL: ${{ inputs.unity_email }}
+        UNITY_PASSWORD: ${{ inputs.unity_password }}
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
+        source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
+        case "${LANGUAGE}" in
+          js|ts|python|flutter|unity) ;; # implemented by this action
+          *) die "unsupported language '${LANGUAGE}'. Supported values: js ts python flutter unity" ;;
+        esac
+        case "${FLUTTER_BUILD_TARGET}" in
+          auto|apk|appbundle|web) ;;
+          *) die "invalid flutter_build_target '${FLUTTER_BUILD_TARGET}'. Expected auto, apk, appbundle or web." ;;
+        esac
+        # Unity's BuildTarget names are plain identifiers; anything else is a typo.
+        case "${UNITY_BUILD_TARGET}" in
+          ''|*[!A-Za-z0-9]*) die "invalid unity_build_target '${UNITY_BUILD_TARGET}'. Expected a Unity build target name such as StandaloneLinux64." ;;
+        esac
+        case "${CACHE}" in
+          true|false) ;;
+          *) die "invalid cache '${CACHE}'. Expected 'true' or 'false'." ;;
+        esac
+        if [ "${LANGUAGE}" = "unity" ]; then
+          # Infrastructure, not a build failure: name the missing secret.
+          # Only emptiness is tested; the values are never printed.
+          missing=()
+          [ -n "${UNITY_EMAIL}" ] || missing+=(unity_email)
+          [ -n "${UNITY_PASSWORD}" ] || missing+=(unity_password)
+          if [ -z "${UNITY_LICENSE}" ] && [ -z "${UNITY_SERIAL}" ]; then
+            missing+=("unity_license (Personal) or unity_serial (Plus/Pro)")
+          fi
+          if [ "${#missing[@]}" -gt 0 ]; then
+            list=""
+            for m in "${missing[@]}"; do list="${list:+${list}, }${m}"; done
+            die "Unity license secrets are missing: ${list}. The Unity Editor needs an activated license to build. Add them as repository secrets and map them in your ci.yml's secrets block (see the Unity guide), or set enable_build_check: false."
+          fi
+          require_cmd docker "game-ci/unity-builder runs the Unity Editor in Docker; use a GitHub-hosted ubuntu runner"
+        fi
+
+    # --- js/ts/python/flutter --------------------------------------------
+
+    - name: Build
+      id: build
+      if: inputs.language != 'unity'
+      # No -e: the build's exit code is captured and reported below.
+      shell: bash --noprofile --norc -o pipefail {0}
+      working-directory: ${{ inputs.working_dir }}
+      env:
+        LANGUAGE: ${{ inputs.language }}
+        BUILD_COMMAND: ${{ inputs.build_command }}
+        FLUTTER_BUILD_TARGET: ${{ inputs.flutter_build_target }}
+      run: |
+        set -uo pipefail # no -e: the build's exit code is captured below
+        # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
+        source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
+        set +e # lib.sh turns -e back on; this step captures exit codes itself
+        out_dir="${RUNNER_TEMP}/build"
+        mkdir -p "${out_dir}"
+        log="${out_dir}/build.log"
+        cmd=()
+        if [ -n "${BUILD_COMMAND}" ]; then
+          # Consumer-controlled command from its own workflow file (not PR
+          # content), so running it directly is safe.
+          cmd=(bash -c "${BUILD_COMMAND}")
+          # One line: it goes into step outputs and the summary.
+          label="${BUILD_COMMAND//$'\n'/ }"
+        else
+          case "${LANGUAGE}" in
+            js|ts)
+              # the project's own "build" script
+              require_file package.json
+              # shellcheck disable=SC2016 # single-quoted on purpose: this is JS for `node -e`
+              if ! node -e 'const p=require("./package.json"); process.exit(p.scripts && typeof p.scripts.build === "string" ? 0 : 1)'; then
+                die "package.json in '$(pwd)' has no \"build\" script, so there is nothing to build. Add one (e.g. \"build\": \"tsc -p .\" or \"vite build\"), set build_command, or set enable_build_check: false."
+              fi
+              manager="$(detect_package_manager .)"
+              cmd=("${manager}" run build)
+              label="${manager} run build"
+              ;;
+            python)
+              # a wheel, built by the project's declared build backend
+              require_cmd python "actions/setup-python, run by the setup action, should have installed it"
+              if [ ! -f pyproject.toml ] && [ ! -f setup.py ]; then
+                die "no pyproject.toml or setup.py in '$(pwd)', so there is no package to build. Set build_command (e.g. 'python -m compileall -q src'), or set enable_build_check: false."
+              fi
+              rm -rf "${out_dir}/dist"
+              cmd=(python -m pip wheel --no-deps --no-cache-dir --wheel-dir "${out_dir}/dist" .)
+              label="pip wheel ."
+              ;;
+            flutter)
+              # flutter build, for the platform the project has
+              require_cmd flutter "subosito/flutter-action, run by the setup action, should have installed it"
+              target="${FLUTTER_BUILD_TARGET}"
+              if [ "${target}" = "auto" ]; then
+                if [ -d android ]; then target=apk
+                elif [ -d web ]; then target=web
+                else
+                  die "no android/ or web/ folder in '$(pwd)', so there is no app to build (a package has none). Set flutter_build_target or build_command, or set enable_build_check: false."
+                fi
+              fi
+              case "${target}" in
+                apk) cmd=(flutter build apk --debug) ;; # debug: no signing keys needed
+                appbundle) cmd=(flutter build appbundle --debug) ;;
+                web) cmd=(flutter build web) ;;
+              esac
+              label="${cmd[*]}"
+              ;;
+          esac
+        fi
+        echo "Running: ${label}"
+        "${cmd[@]}" 2>&1 | tee "${log}"
+        code=${PIPESTATUS[0]}
+        {
+          echo "label=${label}"
+          echo "exit_code=${code}"
+        } >> "$GITHUB_OUTPUT"
+        if [ "${code}" -eq 0 ] && [ "${LANGUAGE}" = "python" ] && [ -z "${BUILD_COMMAND}" ]; then
+          # pip can exit 0 having built nothing only in odd setups; check.
+          wheel="$(find "${out_dir}/dist" -name '*.whl' -print -quit 2>/dev/null)"
+          if [ -z "${wheel}" ]; then
+            echo "::error::pip wheel exited 0 but produced no .whl file in ${out_dir}/dist."
+            echo "exit_code=99" >> "$GITHUB_OUTPUT"
+          else
+            echo "artifact=$(basename "${wheel}")" >> "$GITHUB_OUTPUT"
+          fi
+        fi
+
+    # --- unity ---------------------------------------------------------
+
+    - name: Cache Unity Library folder
+      # Shares the unit-test action's key, so either job's saved import
+      # cache speeds up the other.
+      if: inputs.language == 'unity' && inputs.cache == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ inputs.working_dir }}/Library
+        key: unity-library-${{ runner.os }}-${{ hashFiles(format('{0}/Assets/**', inputs.working_dir), format('{0}/Packages/**', inputs.working_dir), format('{0}/ProjectSettings/**', inputs.working_dir)) }}
+        restore-keys: |
+          unity-library-${{ runner.os }}-
+
+    - name: Build Unity player
+      id: unity_build
+      if: inputs.language == 'unity'
+      continue-on-error: true # reported by the summary step below
+      # v4.8.2 bundles its own scripts (no tool downloaded at run time), so
+      # this SHA pin fixes everything that runs.
+      uses: game-ci/unity-builder@4423ee75828dff56037d1d1cfdac6b68e3a6ba00 # v4.8.2
+      env:
+        UNITY_LICENSE: ${{ inputs.unity_license }}
+        UNITY_SERIAL: ${{ inputs.unity_serial }}
+        UNITY_EMAIL: ${{ inputs.unity_email }}
+        UNITY_PASSWORD: ${{ inputs.unity_password }}
+      with:
+        projectPath: ${{ inputs.working_dir }}
+        targetPlatform: ${{ inputs.unity_build_target }}
+        buildsPath: unity-build
+        # Semantic versioning reads git tags and refuses a dirty tree; a CI
+        # check build needs no version.
+        versioning: None
+
+    - name: Summarize result
+      id: classify
+      # The non-unity Build step ends with exit 0 after any build (its exit
+      # code is an output); it fails only on a setup error (die), which
+      # already explains itself. The Unity build is continue-on-error.
+      if: steps.build.outcome == 'success' || steps.unity_build.outcome == 'success' || steps.unity_build.outcome == 'failure'
+      shell: bash
+      env:
+        LANGUAGE: ${{ inputs.language }}
+        LABEL: ${{ steps.build.outputs.label }}
+        EXIT_CODE: ${{ steps.build.outputs.exit_code }}
+        ARTIFACT: ${{ steps.build.outputs.artifact }}
+        UNITY_OUTCOME: ${{ steps.unity_build.outcome }}
+        UNITY_EXIT: ${{ steps.unity_build.outputs.engineExitCode }}
+        UNITY_TARGET: ${{ inputs.unity_build_target }}
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
+        source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
+        out_dir="${RUNNER_TEMP}/build"
+        mkdir -p "${out_dir}"
+        tf="${GITHUB_ACTION_PATH}/../../../scripts/tool-findings.mjs"
+        detail=()
+        if [ "${LANGUAGE}" = "unity" ]; then
+          what="Unity player build (${UNITY_TARGET})"
+          if [ "${UNITY_OUTCOME}" = "success" ]; then passed=true; else passed=false; fi
+          why="the Unity build failed (engine exit code ${UNITY_EXIT:-unknown}): C# compile errors, a license activation failure or a build-script error. See the 'Build Unity player' step's log"
+        else
+          what="${LABEL:-the build}"
+          if [ "${EXIT_CODE:-1}" = "0" ]; then passed=true; else passed=false; fi
+          why="'${LABEL}' exited with code ${EXIT_CODE:-unknown}"
+          [ -f "${out_dir}/build.log" ] && detail=("-" "${out_dir}/build.log")
+        fi
+        if [ "${passed}" = true ]; then
+          text="${what} succeeded${ARTIFACT:+ (${ARTIFACT})}"
+          summary "### Build check: pass"
+          summary "${text}."
+        else
+          text="${what} failed: ${why}"
+          summary "### Build check: findings"
+          summary "${text}."
+          if [ -f "${out_dir}/build.log" ]; then
+            summary "Last lines of the build output:"
+            summary '```'
+            # shellcheck disable=SC2016 # literal backticks: a log line can't close the code block
+            summary "$(tail -n 40 "${out_dir}/build.log" | sed 's/```/` ` `/g')"
+            summary '```'
+          fi
+        fi
+        node "${tf}" summary "${out_dir}/check-summary.json" build "${passed}" "${text}" "${detail[@]}"
+        echo "passed=${passed}" >> "$GITHUB_OUTPUT"
+        echo "text=${text}" >> "$GITHUB_OUTPUT"
+
+    - name: Upload build result artifact
+      if: steps.classify.outcome == 'success'
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: build-results
+        path: ${{ runner.temp }}/build/check-summary.json
+        if-no-files-found: warn
+        retention-days: 7
+
+    - name: Enforce build result
+      if: steps.classify.outcome == 'success' && steps.classify.outputs.passed != 'true'
+      shell: bash
+      env:
+        TEXT: ${{ steps.classify.outputs.text }}
+      run: |
+        set -euo pipefail
+        echo "::error title=Build check::${TEXT:-the build did not complete}. The end of the build output is in the job summary."
+        exit 1

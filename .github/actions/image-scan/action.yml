@@ -1,0 +1,247 @@
+# .github/actions/image-scan/action.yml
+#
+# What: Builds the project's Docker image (never pushed anywhere) and scans
+#       it for known vulnerabilities: the OS packages of the base image and
+#       the language packages installed into it. Uses osv-scanner (the same
+#       pinned, checksum-verified binary as the dependency scan) on the image
+#       saved as a tar archive, so no registry and no Docker daemon access by
+#       the scanner are needed. Findings get the dependency scan's tables
+#       (scripts/parse-osv-results.mjs: aliases merged, highest severity
+#       first; image packages have no line in the PR to annotate), SARIF in
+#       code scanning (category
+#       "image-scan", so it never replaces the dependency scan's), and the
+#       "image-scan-results" artifact for the CI Result job and AI review.
+# Languages: all: it reads only the Dockerfile (there is no `language` input).
+# Needs: a Dockerfile, Docker on the runner (GitHub-hosted Ubuntu runners
+#        have it), and network access to github.com (scanner download),
+#        api.osv.dev (the scan) and whatever registries the Dockerfile pulls
+#        from. No secrets beyond the default GITHUB_TOKEN (SARIF upload). A
+#        base image from a private registry needs a docker login step before
+#        this one.
+# Exits non-zero on: an invalid input, no Dockerfile, the image failing to
+#        build (the Dockerfile is broken: shown with the end of the build
+#        log), the scanner failing (download, checksum, network: a crash,
+#        distinct from findings), or vulnerabilities at/above
+#        `severity_threshold`.
+name: Container Image Scan
+description: Builds the Docker image and scans its OS and language packages with osv-scanner.
+
+inputs:
+  working_dir:
+    description: "Directory the dockerfile and context paths are relative to, relative to repo root."
+    required: false
+    default: '.'
+  dockerfile:
+    description: "Path to the Dockerfile, relative to working_dir."
+    required: false
+    default: 'Dockerfile'
+  context:
+    description: "Docker build context, relative to working_dir."
+    required: false
+    default: '.'
+  target:
+    description: "Optional multi-stage build target (the stage that ships). Empty builds the last stage."
+    required: false
+    default: ''
+  severity_threshold:
+    description: "Minimum severity that fails the check: LOW, MEDIUM, HIGH, or CRITICAL."
+    required: false
+    default: 'HIGH'
+
+runs:
+  using: composite
+  steps:
+    - name: Validate inputs
+      shell: bash
+      working-directory: ${{ inputs.working_dir }}
+      env:
+        DOCKERFILE: ${{ inputs.dockerfile }}
+        CONTEXT: ${{ inputs.context }}
+        TARGET: ${{ inputs.target }}
+        SEVERITY_THRESHOLD: ${{ inputs.severity_threshold }}
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
+        source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
+        case "${SEVERITY_THRESHOLD}" in
+          LOW|MEDIUM|HIGH|CRITICAL) ;;
+          *) die "invalid severity_threshold '${SEVERITY_THRESHOLD}'. Expected LOW, MEDIUM, HIGH or CRITICAL." ;;
+        esac
+        # Paths and the stage name go on the docker command line: plain
+        # path characters only.
+        for v in "${DOCKERFILE}" "${CONTEXT}"; do
+          case "${v}" in
+            ''|-*|*[!A-Za-z0-9._/-]*) die "invalid path '${v}' in dockerfile/context: use letters, digits, '.', '_', '-' and '/' only." ;;
+          esac
+        done
+        case "${TARGET}" in
+          *[!A-Za-z0-9._-]*) die "invalid target '${TARGET}': a Dockerfile stage name has letters, digits, '.', '_' and '-' only." ;;
+        esac
+        require_cmd docker "GitHub-hosted Ubuntu runners have it; on a self-hosted runner install Docker"
+        if [ ! -f "${DOCKERFILE}" ]; then
+          die "no Dockerfile at '$(pwd)/${DOCKERFILE}'. Set the dockerfile input to its path (relative to working_dir), or set enable_image_scan: false."
+        fi
+        [ -d "${CONTEXT}" ] || die "the build context '$(pwd)/${CONTEXT}' is not a folder."
+
+    - name: Build image
+      id: build
+      # No -e: a failed build is reported with the end of its log below.
+      shell: bash --noprofile --norc -o pipefail {0}
+      working-directory: ${{ inputs.working_dir }}
+      env:
+        DOCKERFILE: ${{ inputs.dockerfile }}
+        CONTEXT: ${{ inputs.context }}
+        TARGET: ${{ inputs.target }}
+      run: |
+        set -uo pipefail # no -e: the build's exit code is captured below
+        # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
+        source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
+        set +e # lib.sh turns -e back on; this step captures exit codes itself
+        out_dir="${RUNNER_TEMP}/image-scan"
+        mkdir -p "${out_dir}"
+        # A local tag only: the image is never pushed.
+        tag="ci-image-scan:${GITHUB_RUN_ID}-${GITHUB_RUN_ATTEMPT}"
+        target_args=()
+        [ -n "${TARGET}" ] && target_args=(--target "${TARGET}")
+        # BuildKit needs the buildx plugin: GitHub-hosted runners have it, a self-hosted one may not,
+        # so fall back to the classic builder (which has no --progress option) instead of failing.
+        if docker buildx version >/dev/null 2>&1; then
+          DOCKER_BUILDKIT=1 docker build --progress=plain -f "${DOCKERFILE}" "${target_args[@]}" -t "${tag}" "${CONTEXT}" 2>&1 | tee "${out_dir}/build.log"
+          code=${PIPESTATUS[0]}
+        else
+          echo "::warning::docker buildx is not installed on this runner; building with the classic builder."
+          DOCKER_BUILDKIT=0 docker build -f "${DOCKERFILE}" "${target_args[@]}" -t "${tag}" "${CONTEXT}" 2>&1 | tee "${out_dir}/build.log"
+          code=${PIPESTATUS[0]}
+        fi
+        if [ "${code}" -ne 0 ]; then
+          summary "### Container image scan: the image did not build"
+          summary "\`docker build\` exited with code ${code}, so there is no image to scan. Last lines of the build output:"
+          summary '```'
+          # shellcheck disable=SC2016 # literal backticks: a log line can't close the code block
+          summary "$(tail -n 40 "${out_dir}/build.log" | sed 's/```/` ` `/g')"
+          summary '```'
+          die "the Docker image did not build (docker build exited with code ${code}). Fix the Dockerfile; the end of the build output is in the job summary."
+        fi
+        # The scanner reads the saved image, so it needs no Docker access.
+        docker save "${tag}" -o "${out_dir}/image.tar" || die "could not save the built image with docker save."
+        echo "image_tar=${out_dir}/image.tar" >> "$GITHUB_OUTPUT"
+        echo "tag=${tag}" >> "$GITHUB_OUTPUT"
+
+    - name: Install osv-scanner
+      id: install
+      shell: bash
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
+        source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
+        require_cmd curl
+        require_cmd sha256sum
+        # Same version and checksum as .github/actions/dependency-scan/: keep them in step.
+        version="2.5.1"
+        checksum="f9f25499a2c8cc367b3af45df2ea7eeca7fbccceab9c35079968f4b3652194be"
+        bin_path="${RUNNER_TEMP}/osv-scanner"
+        curl -sSL --fail -o "${bin_path}" "https://github.com/google/osv-scanner/releases/download/v${version}/osv-scanner_linux_amd64" \
+          || die "failed to download osv-scanner v${version} from github.com — check network access / GitHub status."
+        if ! echo "${checksum}  ${bin_path}" | sha256sum -c - >/dev/null 2>&1; then
+          die "osv-scanner v${version} download failed checksum verification. Refusing to execute a binary that doesn't match the known-good SHA256."
+        fi
+        chmod 0755 "${bin_path}"
+        echo "bin_path=${bin_path}" >> "$GITHUB_OUTPUT"
+
+    - name: Scan image
+      id: scan
+      # No -e: osv-scanner exits 1 when it finds vulnerabilities; the
+      # verdict comes from parsing its JSON below.
+      shell: bash --noprofile --norc -o pipefail {0}
+      env:
+        BIN_PATH: ${{ steps.install.outputs.bin_path }}
+        IMAGE_TAR: ${{ steps.build.outputs.image_tar }}
+      run: |
+        set -uo pipefail # no -e: classification is based on whether valid output was produced
+        out_dir="${RUNNER_TEMP}/image-scan"
+        "${BIN_PATH}" scan image --archive --format json "${IMAGE_TAR}" > "${out_dir}/osv-results.json"
+        echo "json_exit_code=$?" >> "$GITHUB_OUTPUT"
+        "${BIN_PATH}" scan image --archive --format sarif "${IMAGE_TAR}" > "${out_dir}/image-scan.sarif"
+        echo "sarif_exit_code=$?" >> "$GITHUB_OUTPUT"
+        # The archive is large and no longer needed.
+        rm -f "${IMAGE_TAR}"
+
+    - name: Classify and summarize result
+      id: classify
+      shell: bash
+      continue-on-error: true
+      env:
+        SEVERITY_THRESHOLD: ${{ inputs.severity_threshold }}
+        JSON_EXIT: ${{ steps.scan.outputs.json_exit_code }}
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
+        source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
+        out_dir="${RUNNER_TEMP}/image-scan"
+        osv="${GITHUB_ACTION_PATH}/../../../scripts/parse-osv-results.mjs"
+        # 0 = clean, 1 = vulnerabilities; anything else is the scanner failing.
+        if [ "${JSON_EXIT}" != "0" ] && [ "${JSON_EXIT}" != "1" ]; then
+          echo "outcome=crash" >> "$GITHUB_OUTPUT"
+          die "osv-scanner exited with code '${JSON_EXIT}' scanning the image — a scanner or network problem, not a vulnerability finding (128 means it found no packages it can read in the image). See the 'Scan image' step's log."
+        fi
+        if ! node "${osv}" "${out_dir}/osv-results.json" "${SEVERITY_THRESHOLD}" > "${out_dir}/parse-result.json"; then
+          echo "outcome=crash" >> "$GITHUB_OUTPUT"
+          die "could not read osv-scanner's image results as valid JSON — treating this as a scanner crash, not findings."
+        fi
+        # shellcheck disable=SC2016 # single-quoted on purpose: this is JS for `node -e`, not a bash expansion
+        table="$(node -e '
+          const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8"));
+          console.log(`| Severity | Count |\n|---|---|\n| Critical | ${r.counts.CRITICAL} |\n| High | ${r.counts.HIGH} |\n| Medium | ${r.counts.MEDIUM} |\n| Low | ${r.counts.LOW} |\n| Unknown (not gated) | ${r.counts.UNKNOWN} |\n\nThreshold: ${r.threshold} — ${r.atOrAboveThreshold} finding(s) at/above threshold.`);
+        ' "${out_dir}/parse-result.json")"
+        summary "### Container image scan"
+        summary "${table}"
+        total="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).total)' "${out_dir}/parse-result.json")"
+        if [ "${total}" -gt 0 ]; then
+          summary "#### Vulnerable packages in the image"
+          summary "$(node "${osv}" "${out_dir}/osv-results.json" "${SEVERITY_THRESHOLD}" markdown)"
+        fi
+        at_or_above="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).atOrAboveThreshold)' "${out_dir}/parse-result.json")"
+        if [ "${at_or_above}" -eq 0 ]; then
+          echo "outcome=pass" >> "$GITHUB_OUTPUT"
+        else
+          echo "outcome=findings" >> "$GITHUB_OUTPUT"
+        fi
+
+    - name: Upload SARIF
+      if: steps.classify.outputs.outcome == 'pass' || steps.classify.outputs.outcome == 'findings'
+      # continue-on-error: needs GitHub Code Security on a private repo; the
+      # summary table and the artifact below are not license-gated.
+      continue-on-error: true
+      uses: github/codeql-action/upload-sarif@db488ddef3bf6cb639b32c2e9a7c0a7ea8271d28 # v4.37.8
+      with:
+        sarif_file: ${{ runner.temp }}/image-scan/image-scan.sarif
+        category: image-scan
+
+    - name: Upload scan results artifact
+      # osv-scanner's raw JSON, read by CI Result and the AI review.
+      if: steps.classify.outputs.outcome == 'pass' || steps.classify.outputs.outcome == 'findings'
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: image-scan-results
+        path: ${{ runner.temp }}/image-scan/osv-results.json
+        if-no-files-found: warn
+        retention-days: 7
+
+    - name: Enforce image-scan result
+      if: steps.classify.outputs.outcome != 'pass'
+      shell: bash
+      env:
+        OUTCOME: ${{ steps.classify.outputs.outcome }}
+        SEVERITY_THRESHOLD: ${{ inputs.severity_threshold }}
+      run: |
+        set -euo pipefail
+        if [ "${OUTCOME}" != "findings" ]; then
+          echo "::error::the image scan did not complete (outcome: '${OUTCOME:-unknown}'). This is a scanner/infrastructure problem, not a vulnerability finding — see the steps above."
+          exit 1
+        fi
+        echo "::error title=Container image scan::the image has vulnerabilities at or above ${SEVERITY_THRESHOLD}. To fix: move the Dockerfile's FROM to a newer (or slimmer) base image tag, upgrade the packages it installs to their 'Fixed in' versions, and rebuild."
+        echo
+        echo "Vulnerable packages (highest severity first):"
+        node "${GITHUB_ACTION_PATH}/../../../scripts/parse-osv-results.mjs" "${RUNNER_TEMP}/image-scan/osv-results.json" "${SEVERITY_THRESHOLD}" text \
+          || echo "(could not render the findings table — see the job summary)"
+        exit 1

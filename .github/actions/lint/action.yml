@@ -1,10 +1,15 @@
 # .github/actions/lint/action.yml
 #
 # What: Runs the language's linter — ESLint for js/ts, `ruff check` for
-#       python — and emits SARIF for GitHub code scanning, plus a findings
-#       table in the job summary and capped inline PR annotations.
-# Languages: js, ts, python. flutter/unity hard-fail as not yet implemented;
-#        any other `language` value hard-fails with the supported list.
+#       python, `dart analyze` for flutter — and emits SARIF for GitHub code
+#       scanning, plus a findings table in the job summary and capped inline
+#       PR annotations. The Dart analyzer has no SARIF output, so its
+#       machine-readable output is converted by
+#       scripts/dart-analyze-to-sarif.mjs.
+# Languages: js, ts, python, flutter. unity hard-fails as not available:
+#        Unity C# has no project files outside the Unity Editor (it
+#        generates them), so no C# analyzer can be run on a plain checkout.
+#        Any other `language` value hard-fails with the supported list.
 # Needs: js/ts: an ESLint config already committed in `working_dir` (this
 #        action never generates one), and `eslint` itself resolvable via npx
 #        (the setup action's install step should already have provided it as
@@ -13,27 +18,33 @@
 #        pyproject.toml extras the setup action installs) and `node` (only
 #        to run the SARIF summarizer; preinstalled on GitHub-hosted runners).
 #        Ruff reads its rules from the project's own pyproject.toml/ruff.toml.
+#        flutter: the Flutter SDK on PATH and dependencies fetched (the setup
+#        action does both), and `node` for the SARIF converter. The analyzer
+#        reads its rules from the project's own analysis_options.yaml (e.g.
+#        `include: package:flutter_lints/flutter.yaml`); without one it uses
+#        the analyzer's defaults.
 #        No secrets required beyond the default GITHUB_TOKEN (used only for
 #        the SARIF upload).
 # Exits non-zero on: an unsupported/not-yet-implemented `language`, an
 #        invalid `fail_on` value, a missing ESLint config / missing ruff, the
 #        linter crashing (bad config / parser error — distinct from lint
 #        findings), or real lint findings at/above the `fail_on` severity.
-#        (`fail_on` only affects ESLint; ruff has a single severity, so any
-#        ruff finding fails the check.)
-name: Lint (JS/TS/Python)
-description: Runs ESLint or ruff and uploads SARIF results.
+#        (`fail_on` affects ESLint and the Dart analyzer; ruff has a single
+#        severity, so any ruff finding fails the check. Dart INFO-level
+#        findings, mostly lint-rule hints, are shown but never fail.)
+name: Lint (JS/TS/Python/Flutter)
+description: Runs ESLint, ruff or the Dart analyzer and uploads SARIF results.
 
 inputs:
   language:
-    description: "Language to lint. js, ts and python are implemented in this version."
+    description: "Language to lint. js, ts, python and flutter are implemented in this version."
     required: true
   working_dir:
     description: "Directory to lint, relative to repo root."
     required: false
     default: '.'
   fail_on:
-    description: "Minimum severity that fails the check: 'error' or 'warning'. Affects ESLint only; any ruff finding fails."
+    description: "Minimum severity that fails the check: 'error' or 'warning'. Affects ESLint and the Dart analyzer; any ruff finding fails."
     required: false
     default: 'error'
 
@@ -50,10 +61,11 @@ runs:
         # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
         source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
         case "${LANGUAGE}" in
-          js|ts|python)
+          js|ts|python|flutter)
             ;; # implemented by this action
-          flutter|unity)
-            die "language '${LANGUAGE}' is not yet implemented in this version"
+          unity)
+            # No analyzer without the editor-generated .csproj files.
+            die "lint is not available for unity: Unity C# projects have no .csproj/.sln outside the Unity Editor, so no C# analyzer can run on the checkout. Set enable_lint: false (C# security rules run in the SAST check, enable_sast)."
             ;;
           *)
             die "unsupported language '${LANGUAGE}'. Supported values: js ts python flutter unity"
@@ -118,6 +130,24 @@ runs:
         require_cmd ruff "add ruff to requirements.txt (or to the pyproject.toml extras named by the setup action's pip_extras) so the setup action installs it"
         ruff --version
 
+    - name: Check the Dart analyzer is available
+      if: inputs.language == 'flutter'
+      shell: bash
+      working-directory: ${{ inputs.working_dir }}
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
+        source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
+        require_cmd node "the SARIF converter needs it; it is preinstalled on GitHub-hosted runners"
+        require_cmd dart "it ships with the Flutter SDK, which the setup action installs"
+        require_file pubspec.yaml
+        # The analyzer resolves imports through this file; without it every
+        # package import is an error, which would look like real findings.
+        if [ ! -f .dart_tool/package_config.json ]; then
+          die "no .dart_tool/package_config.json in '$(pwd)': dependencies were not fetched. The setup action runs 'flutter pub get'; make sure it ran in this job with the same working_dir."
+        fi
+        dart --version
+
     - name: Run linter
       id: run
       # GitHub's default `shell: bash` invokes `bash -eo pipefail {0}` — -e
@@ -158,6 +188,36 @@ runs:
               ruff check . --no-cache --output-format concise || true
             fi
             ;;
+          flutter)
+            # dart analyze (machine format), converted to SARIF. Its exit
+            # code only says the worst severity found (3 errors, 2 warnings,
+            # 1 infos, 0 none); anything else is the analyzer itself failing.
+            # The verdict is computed from the findings and fail_on, then
+            # mapped onto the 0 = clean / 1 = findings / other = crash codes
+            # the classify step below expects from every linter.
+            dart analyze --format=machine . > dart-analyze.txt 2>&1
+            analyze_code=$?
+            # Readable in this step's log; the SARIF file isn't.
+            cat dart-analyze.txt
+            # Paths are made relative to GITHUB_WORKSPACE (the repo root), not
+            # to working_dir, so annotations land on the right file either way.
+            if [ "${analyze_code}" -gt 3 ]; then
+              code=${analyze_code}
+            elif ! counts="$(node "${GITHUB_ACTION_PATH}/../../../scripts/dart-analyze-to-sarif.mjs" dart-analyze.txt "${GITHUB_WORKSPACE}" lint.sarif)"; then
+              code=99 # the converter failed: not findings, so report a crash
+            else
+              failing="$(COUNTS="${counts}" FAIL_ON="${FAIL_ON}" node -e '
+                const c = JSON.parse(process.env.COUNTS);
+                console.log(process.env.FAIL_ON === "warning" ? c.error + c.warning : c.error);
+              ')"
+              echo "Dart analyzer: ${counts} (fail_on: ${FAIL_ON}, failing: ${failing})"
+              if [ "${failing}" -gt 0 ]; then code=1; else code=0; fi
+              # Findings the analyzer reported but fail_on lets through.
+              if [ "${code}" -eq 0 ] && [ "$(COUNTS="${counts}" node -e 'console.log(JSON.parse(process.env.COUNTS).total)')" -gt 0 ]; then
+                echo "::notice::The Dart analyzer reported findings below fail_on: ${FAIL_ON}. They do not fail the check; see the 'Run linter' log or the lint-sarif artifact."
+              fi
+            fi
+            ;;
         esac
         echo "exit_code=${code}" >> "$GITHUB_OUTPUT"
 
@@ -176,7 +236,8 @@ runs:
         source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
         # ESLint and ruff share these exit codes: 0 = clean, 1 = lint findings
         # reported, anything else = the linter itself crashed (bad config,
-        # parser error).
+        # parser error). The flutter branch of the run step maps the Dart
+        # analyzer's result onto the same codes.
         if [ -z "${EXIT_CODE}" ] || { [ "${EXIT_CODE}" -ne 0 ] && [ "${EXIT_CODE}" -ne 1 ]; }; then
           echo "outcome=crash" >> "$GITHUB_OUTPUT"
           die "the linter exited with code '${EXIT_CODE:-unknown}', meaning it crashed rather than found lint findings. Check the 'Run linter' step's log above for its own error output."

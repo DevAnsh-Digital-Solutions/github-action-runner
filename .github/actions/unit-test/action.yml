@@ -2,34 +2,59 @@
 #
 # What: Runs the project's test suite and publishes a pass/fail summary to
 #       $GITHUB_STEP_SUMMARY. js/ts: auto-detects Jest vs Vitest. python:
-#       runs pytest. Always collects coverage as a side effect and uploads it
+#       runs pytest. flutter: runs `flutter test`. Always collects coverage as a side effect and uploads it
 #       as the "coverage-report" workflow artifact, which
 #       .github/actions/coverage/ downloads and parses — coverage is a
 #       pure parser with no test-running inputs of its own, so this is the
 #       only place a coverage file gets produced. The raw test report is also
 #       uploaded as the "unit-test-results" artifact for the LLM review.
 #       (js/ts write lcov + json-summary under coverage/; python writes
-#       Cobertura XML to coverage/coverage.xml via pytest-cov.)
-# Languages: js, ts, python. flutter/unity hard-fail as not yet implemented;
-#        any other `language` value hard-fails with the supported list.
+#       Cobertura XML to coverage/coverage.xml via pytest-cov; flutter
+#       writes coverage/lcov.info.) flutter's JSON test report is converted
+#       to JUnit XML (scripts/flutter-json-to-junit.mjs), so it gets the
+#       same summary, annotations and downstream handling as pytest's.
+#       unity: runs the project's Unity Test Framework tests (EditMode and
+#       PlayMode by default) in the Unity Editor via
+#       game-ci/unity-test-runner, in Docker. Its NUnit result files are
+#       converted to JUnit XML (scripts/nunit-to-junit.mjs) and the pass/fail
+#       verdict is read from them, not from the action's own exit status
+#       (which cannot tell a failing test from a license or Docker failure).
+#       Coverage comes from Unity's Code Coverage package: its lcov (or
+#       Cobertura) report is copied to coverage/. The project's Library/
+#       folder (the editor's import cache) is cached between runs.
+# Languages: js, ts, python, flutter, unity. Any other `language` value
+#        hard-fails with the supported list.
 # Needs: js/ts: jest or vitest as a devDependency (or config file).
 #        python: pytest installed (declare it in requirements.txt or the
 #        pyproject.toml extras the setup action installs) and at least one
 #        collectable test. pytest-cov is needed only for coverage: without
 #        it tests still run, a warning is logged, and the coverage check (if
 #        enabled) then fails clearly for lack of a report.
-#        `test_command` overrides detection entirely. No secrets required.
+#        flutter: the Flutter SDK on PATH and dependencies fetched (the setup
+#        action does both), `node` for the report converter, and at least
+#        one *_test.dart file under test/.
+#        unity: a Unity project (the setup action checks it), Docker (on
+#        GitHub-hosted Linux runners), `node`, and Unity license secrets:
+#        unity_email + unity_password with unity_license (Personal: the .ulf
+#        file's contents) or unity_serial (Plus/Pro). For coverage, the
+#        com.unity.testtools.codecoverage package (1.2 or later) in
+#        Packages/manifest.json.
+#        `test_command` overrides detection entirely. No secrets required
+#        except for unity.
 # Exits non-zero on: an unsupported/not-yet-implemented `language`, no test
 #        runner detected (and no override given), both jest and vitest
-#        detected ambiguously, pytest missing, pytest collecting no tests, the
-#        runner itself crashing (distinct from failing tests), or real test
-#        failures.
-name: Unit Test (JS/TS/Python)
-description: Runs Jest, Vitest or pytest and publishes a summary; always collects coverage.
+#        detected ambiguously, pytest missing, pytest collecting no tests, no
+#        flutter *_test.dart files, missing Unity license secrets, an invalid
+#        unity_test_mode / unity_coverage_options, the Unity run producing no
+#        result file for a test mode (license, Docker or compile failure) or
+#        running no tests, the runner itself crashing (distinct from failing
+#        tests), or real test failures.
+name: Unit Test (JS/TS/Python/Flutter/Unity)
+description: Runs Jest, Vitest, pytest, flutter test or the Unity Test Framework and publishes a summary; always collects coverage.
 
 inputs:
   language:
-    description: "Language to test. js, ts and python are implemented in this version."
+    description: "Language to test: js, ts, python, flutter or unity."
     required: true
   working_dir:
     description: "Directory containing the project to test, relative to repo root."
@@ -37,6 +62,34 @@ inputs:
     default: '.'
   test_command:
     description: "Optional override command to run instead of the auto-detected runner."
+    required: false
+    default: ''
+  cache:
+    description: "unity only: 'true' (default) restores and saves the Unity project's Library/ folder between runs; 'false' imports the project from scratch every run."
+    required: false
+    default: 'true'
+  unity_test_mode:
+    description: "unity only: which Unity Test Framework tests to run: all (EditMode and PlayMode), editmode or playmode."
+    required: false
+    default: 'all'
+  unity_coverage_options:
+    description: "unity only: the Code Coverage package's -coverageOptions. The default keeps the lcov/Cobertura report (generateAdditionalReports) and covers only the project's own code under Assets/."
+    required: false
+    default: 'generateAdditionalMetrics;generateAdditionalReports;assemblyFilters:+<assets>'
+  unity_license:
+    description: "unity only: contents of the Unity license file (.ulf), for a Personal license. Pass a secret."
+    required: false
+    default: ''
+  unity_serial:
+    description: "unity only: Unity serial number, for a Plus/Pro license (instead of unity_license). Pass a secret."
+    required: false
+    default: ''
+  unity_email:
+    description: "unity only: email of the Unity account the license belongs to. Pass a secret."
+    required: false
+    default: ''
+  unity_password:
+    description: "unity only: password of that Unity account. Pass a secret."
     required: false
     default: ''
 
@@ -47,19 +100,32 @@ runs:
       shell: bash
       env:
         LANGUAGE: ${{ inputs.language }}
+        CACHE: ${{ inputs.cache }}
+        UNITY_TEST_MODE: ${{ inputs.unity_test_mode }}
+        UNITY_COVERAGE_OPTIONS: ${{ inputs.unity_coverage_options }}
       run: |
         set -euo pipefail
         # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
         source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
         case "${LANGUAGE}" in
-          js|ts|python)
+          js|ts|python|flutter|unity)
             ;; # implemented by this action
-          flutter|unity)
-            die "language '${LANGUAGE}' is not yet implemented in this version"
-            ;;
           *)
             die "unsupported language '${LANGUAGE}'. Supported values: js ts python flutter unity"
             ;;
+        esac
+        case "${CACHE}" in
+          true|false) ;;
+          *) die "invalid cache '${CACHE}'. Expected 'true' or 'false'." ;;
+        esac
+        case "${UNITY_TEST_MODE}" in
+          all|editmode|playmode) ;;
+          *) die "invalid unity_test_mode '${UNITY_TEST_MODE}'. Expected one of: all, editmode, playmode." ;;
+        esac
+        # Handed to the Unity Editor's command line inside game-ci's
+        # container, so only accept what coverage options can contain.
+        case "${UNITY_COVERAGE_OPTIONS}" in
+          *[!A-Za-z0-9\;:,+\<\>._*-]*) die "invalid unity_coverage_options '${UNITY_COVERAGE_OPTIONS}'. Expected Code Coverage options such as 'generateAdditionalReports;assemblyFilters:+<assets>'." ;;
         esac
 
     - name: Detect test runner
@@ -69,6 +135,10 @@ runs:
       env:
         LANGUAGE: ${{ inputs.language }}
         TEST_COMMAND: ${{ inputs.test_command }}
+        UNITY_LICENSE: ${{ inputs.unity_license }}
+        UNITY_SERIAL: ${{ inputs.unity_serial }}
+        UNITY_EMAIL: ${{ inputs.unity_email }}
+        UNITY_PASSWORD: ${{ inputs.unity_password }}
       run: |
         set -euo pipefail
         # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
@@ -119,7 +189,94 @@ runs:
               echo "::warning::pytest-cov is not installed, so no coverage report will be produced. Add pytest-cov to requirements.txt if the coverage check is enabled."
             fi
             ;;
+          flutter)
+            # flutter test (coverage built in, via --coverage)
+            require_cmd flutter "subosito/flutter-action, run by the setup action, should have installed it"
+            require_cmd node "the test report converter needs it; it is preinstalled on GitHub-hosted runners"
+            require_file pubspec.yaml
+            # flutter test exits 1 when it finds no test files, the same code
+            # as failing tests, and writes no report: catch it here instead.
+            if [ ! -d test ] || [ -z "$(find test -name '*_test.dart' -print -quit)" ]; then
+              die "no Flutter tests found in '$(pwd)/test'. Add test files named *_test.dart under test/, or pass the test_command input."
+            fi
+            echo "runner=flutter" >> "$GITHUB_OUTPUT"
+            echo "cov=true" >> "$GITHUB_OUTPUT"
+            ;;
+          unity)
+            # Unity Test Framework, run by game-ci/unity-test-runner in Docker
+            require_cmd docker "game-ci/unity-test-runner runs the Unity Editor in Docker; use a GitHub-hosted ubuntu runner (runner_label) or a self-hosted Linux runner with Docker"
+            require_cmd node "the test report converter needs it; it is preinstalled on GitHub-hosted runners"
+            require_file ProjectSettings/ProjectVersion.txt
+            # Infrastructure, not a test failure: say exactly which secret is
+            # missing. Only emptiness is tested; the values are never printed.
+            # Secrets are empty on pull requests from forks, too.
+            missing=()
+            [ -n "${UNITY_EMAIL}" ] || missing+=(unity_email)
+            [ -n "${UNITY_PASSWORD}" ] || missing+=(unity_password)
+            if [ -z "${UNITY_LICENSE}" ] && [ -z "${UNITY_SERIAL}" ]; then
+              missing+=("unity_license (Personal) or unity_serial (Plus/Pro)")
+            fi
+            if [ "${#missing[@]}" -gt 0 ]; then
+              list=""
+              for m in "${missing[@]}"; do list="${list:+${list}, }${m}"; done
+              die "Unity license secrets are missing: ${list}. The Unity Editor needs an activated license to run tests. Add them as repository secrets (UNITY_EMAIL, UNITY_PASSWORD, and UNITY_LICENSE or UNITY_SERIAL) and map them in your ci.yml's secrets block, or use secrets: inherit. Pull requests from forks get no secrets, so set enable_unit_test: false for them."
+            fi
+            echo "runner=unity" >> "$GITHUB_OUTPUT"
+            # Without the Code Coverage package the editor ignores
+            # -enableCodeCoverage and writes no report: tests still run, and
+            # the coverage check (if on) then fails clearly for lack of one.
+            if grep -q '"com.unity.testtools.codecoverage"' Packages/manifest.json; then
+              echo "cov=true" >> "$GITHUB_OUTPUT"
+            else
+              echo "cov=false" >> "$GITHUB_OUTPUT"
+              echo "::warning::the Unity Code Coverage package (com.unity.testtools.codecoverage) is not in Packages/manifest.json, so no coverage report will be produced. Add it (Window > Package Manager) if the coverage check is enabled."
+            fi
+            ;;
         esac
+
+    # --- Unity: the editor run itself (a `uses:` step, so not in the case
+    # block below; its results are read there) -------------------------
+    - name: Cache Unity Library folder
+      # The editor's import cache. Restoring it skips re-importing every
+      # asset, often the slowest part of a run. Keyed on the project's
+      # contents; the prefix fallback restores the closest older cache, which
+      # the editor then updates incrementally.
+      if: steps.detect.outputs.runner == 'unity' && inputs.cache == 'true'
+      uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      with:
+        path: ${{ inputs.working_dir }}/Library
+        key: unity-library-${{ runner.os }}-${{ hashFiles(format('{0}/Assets/**', inputs.working_dir), format('{0}/Packages/**', inputs.working_dir), format('{0}/ProjectSettings/**', inputs.working_dir)) }}
+        restore-keys: |
+          unity-library-${{ runner.os }}-
+
+    - name: Run Unity tests
+      id: unity_run
+      if: steps.detect.outputs.runner == 'unity'
+      # The verdict comes from the result files in "Run tests" below, so a
+      # failing test (or a license/Docker failure) must not stop this job
+      # before that step can say which one it was.
+      continue-on-error: true
+      # v4.3.3, not v4.4+: from v4.4 the action downloads a separate game-ci
+      # CLI binary at run time ("latest" by default), which this SHA pin
+      # would not cover. v4.3.3 runs only the scripts in its own commit.
+      uses: game-ci/unity-test-runner@09f6cff2f315d95f0820ba644ca998503f3935aa # v4.3.3
+      env:
+        UNITY_LICENSE: ${{ inputs.unity_license }}
+        UNITY_SERIAL: ${{ inputs.unity_serial }}
+        UNITY_EMAIL: ${{ inputs.unity_email }}
+        UNITY_PASSWORD: ${{ inputs.unity_password }}
+      with:
+        projectPath: ${{ inputs.working_dir }}
+        testMode: ${{ inputs.unity_test_mode }}
+        # Both relative to the workspace (not working_dir): game-ci writes
+        # results to <artifactsPath>/<mode>-results.xml and coverage to
+        # CodeCoverage/, both under the repo root.
+        artifactsPath: unity-test-artifacts
+        coverageOptions: ${{ inputs.unity_coverage_options }}
+        # Empty: with a token game-ci posts its own check run, which needs
+        # checks: write this job does not have; this action publishes the
+        # results itself.
+        githubToken: ''
 
     - name: Run tests
       id: run
@@ -134,6 +291,8 @@ runs:
         RUNNER: ${{ steps.detect.outputs.runner }}
         HAS_COV: ${{ steps.detect.outputs.cov }}
         TEST_COMMAND: ${{ inputs.test_command }}
+        UNITY_TEST_MODE: ${{ inputs.unity_test_mode }}
+        UNITY_OUTCOME: ${{ steps.unity_run.outcome }}
       run: |
         set -uo pipefail # no -e: we capture the runner's exit code ourselves below
         code=0
@@ -169,6 +328,72 @@ runs:
             python -m pytest --junitxml=pytest-results.xml "${cov_flags[@]}"
             code=$?
             ;;
+          flutter)
+            # --coverage writes coverage/lcov.info; --file-reporter keeps the
+            # normal readable output in this log while the machine-readable
+            # event stream goes to a file, converted to JUnit XML below.
+            rm -f flutter-results.json flutter-results.xml
+            flutter test --coverage --file-reporter json:flutter-results.json
+            code=$?
+            if [ -s flutter-results.json ]; then
+              # Suite paths relative to the repo root, like pytest's report.
+              if ! node "${GITHUB_ACTION_PATH}/../../../scripts/flutter-json-to-junit.mjs" flutter-results.json "${GITHUB_WORKSPACE}" > flutter-results.xml; then
+                # Leaves no report, so the classify step calls it a crash
+                # rather than trusting an exit code it cannot back up.
+                echo "::error::could not convert flutter-results.json to JUnit XML (see the error above)."
+                rm -f flutter-results.xml
+                [ "${code}" -eq 0 ] && code=99
+              fi
+            fi
+            ;;
+          unity)
+            # The editor already ran ("Run Unity tests" above). Read its
+            # NUnit result files: one per test mode, so a mode with no file
+            # means that editor run never got to the tests (license
+            # activation, image pull or a compile error; its log is above).
+            rm -f unity-results.xml
+            artifacts="${GITHUB_WORKSPACE}/unity-test-artifacts"
+            modes=(editmode playmode)
+            [ "${UNITY_TEST_MODE}" != "all" ] && modes=("${UNITY_TEST_MODE}")
+            files=()
+            for mode in "${modes[@]}"; do
+              if [ -s "${artifacts}/${mode}-results.xml" ]; then
+                files+=("${artifacts}/${mode}-results.xml")
+              else
+                echo "::error::the Unity ${mode} test run wrote no result file (${artifacts}/${mode}-results.xml). The editor did not reach the tests: check the 'Run Unity tests' step's log for a license activation failure, a Docker/image problem or C# compile errors (outcome: ${UNITY_OUTCOME})."
+                code=99
+              fi
+            done
+            if [ "${code}" -eq 0 ]; then
+              if ! node "${GITHUB_ACTION_PATH}/../../../scripts/nunit-to-junit.mjs" "${GITHUB_WORKSPACE}" "${files[@]}" > unity-results.xml; then
+                echo "::error::could not convert the Unity NUnit result files to JUnit XML (see the error above)."
+                rm -f unity-results.xml
+                code=99
+              elif ! grep -q '<testcase ' unity-results.xml; then
+                # Like pytest's "no tests collected": never reported as a pass.
+                echo "::error::the Unity Test Framework ran no tests (unity_test_mode: ${UNITY_TEST_MODE}). Add tests in a test assembly (an .asmdef referencing UnityEngine.TestRunner / nunit.framework), or set unity_test_mode to the mode your tests use."
+                rm -f unity-results.xml
+                code=98
+              elif grep -qE '<(failure|error) ' unity-results.xml; then
+                code=1
+              fi
+            fi
+            # Coverage: Code Coverage's generateAdditionalReports writes lcov
+            # and Cobertura reports under CodeCoverage/. Copied to coverage/,
+            # where the coverage-report artifact is taken from.
+            cov_src="$(find "${GITHUB_WORKSPACE}/CodeCoverage" -name lcov.info -print -quit 2>/dev/null)"
+            cov_dst="coverage/lcov.info"
+            if [ -z "${cov_src}" ]; then
+              cov_src="$(find "${GITHUB_WORKSPACE}/CodeCoverage" -iname 'Cobertura.xml' -print -quit 2>/dev/null)"
+              cov_dst="coverage/coverage.xml"
+            fi
+            if [ -n "${cov_src}" ]; then
+              mkdir -p coverage
+              cp "${cov_src}" "${cov_dst}"
+            elif [ "${HAS_COV}" = "true" ]; then
+              echo "::warning::the Unity run wrote no lcov.info or Cobertura.xml under CodeCoverage/. Check that unity_coverage_options includes generateAdditionalReports and that the Code Coverage package is 1.2 or later."
+            fi
+            ;;
         esac
         echo "exit_code=${code}" >> "$GITHUB_OUTPUT"
 
@@ -190,6 +415,8 @@ runs:
           jest) results_file="jest-results.json" ;;
           vitest) results_file="vitest-results.json" ;;
           pytest) results_file="pytest-results.xml" ;;
+          flutter) results_file="flutter-results.xml" ;;
+          unity) results_file="unity-results.xml" ;;
         esac
 
         if [ -z "${EXIT_CODE}" ]; then
@@ -202,6 +429,10 @@ runs:
           # a test failure, and never to be reported as a pass.
           echo "outcome=crash" >> "$GITHUB_OUTPUT"
           die "pytest collected no tests in '$(pwd)'. Add tests named test_*.py or *_test.py (check testpaths in pyproject.toml / pytest.ini), or pass the test_command input."
+        elif [ "${RUNNER}" = "unity" ] && [ "${EXIT_CODE}" -ne 1 ]; then
+          # 98/99: the "Run tests" step's own ::error above says what broke.
+          echo "outcome=crash" >> "$GITHUB_OUTPUT"
+          die "the Unity test run did not produce usable results — see the error above from the 'Run tests' step. This is a setup or infrastructure problem, not failing tests."
         elif [ "${EXIT_CODE}" -ne 1 ]; then
           echo "outcome=crash" >> "$GITHUB_OUTPUT"
           die "the test command exited with code '${EXIT_CODE}', which is neither a clean pass (0) nor a normal test-failure exit (1) — treating this as a crash. Check the 'Run tests' step's log above."
@@ -229,12 +460,15 @@ runs:
           jest) results_file="jest-results.json" ;;
           vitest) results_file="vitest-results.json" ;;
           pytest) results_file="pytest-results.xml" ;;
+          flutter) results_file="flutter-results.xml" ;;
+          unity) results_file="unity-results.xml" ;;
         esac
 
         summary "### Unit tests: ${OUTCOME}"
-        if [ "${RUNNER}" = "pytest" ]; then
+        if [ "${RUNNER}" = "pytest" ] || [ "${RUNNER}" = "flutter" ] || [ "${RUNNER}" = "unity" ]; then
           # Totals plus the failing tests' names and messages, from the JUnit
-          # XML pytest wrote; annotations surface the failures on the PR.
+          # XML pytest wrote (or flutter's / Unity's report converted to it);
+          # annotations surface the failures on the PR.
           require_cmd node "the JUnit summarizer needs it; it is preinstalled on GitHub-hosted runners"
           table="$(node "${GITHUB_ACTION_PATH}/../../../scripts/summarize-junit.mjs" "${results_file}" table)"
           summary "${table}"
@@ -265,10 +499,11 @@ runs:
         retention-days: 7
 
     - name: Upload test results artifact
-      # The raw runner report (Jest/Vitest JSON or pytest JUnit XML), so the
-      # advisory LLM review (.github/actions/llm-review/) can name the failing
-      # tests. Only the report matching the runner that ran exists; the other
-      # two paths are simply absent.
+      # The raw runner report (Jest/Vitest JSON, pytest JUnit XML, or
+      # flutter's / Unity's report as JUnit XML), so the advisory LLM review
+      # (.github/actions/llm-review/) can name the failing tests. Only the
+      # report matching the runner that ran exists; the other paths are
+      # simply absent.
       if: steps.classify.outputs.outcome != 'crash'
       uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
       with:
@@ -277,6 +512,8 @@ runs:
           ${{ inputs.working_dir }}/jest-results.json
           ${{ inputs.working_dir }}/vitest-results.json
           ${{ inputs.working_dir }}/pytest-results.xml
+          ${{ inputs.working_dir }}/flutter-results.xml
+          ${{ inputs.working_dir }}/unity-results.xml
         if-no-files-found: ignore # a custom test_command writes no structured report
         retention-days: 7
 

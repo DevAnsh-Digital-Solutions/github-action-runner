@@ -3,7 +3,8 @@
 // Shared by the AI review (scripts/llm-review.mjs) and the CI Result job
 // (scripts/ci-result.mjs): turns each check's real output files (lint SARIF,
 // test report, coverage report, osv-scanner JSON, secret-scan SARIF, SAST
-// findings summary) into
+// findings summary, and the check-summary.json of the format, type, build and
+// PR title checks; osv-scanner JSON again for the image scan) into
 // compact facts and one status per check, and posts/updates a marked PR
 // comment. Nothing here talks to an LLM. Unit-tested in
 // tests/test_llm-review.mjs and tests/test_ci-result.mjs.
@@ -186,7 +187,32 @@ export function summarizeSast(text, { maxItems = 25 } = {}) {
   };
 }
 
-export const CHECK_TITLES = { lint: 'Lint', tests: 'Unit tests', coverage: 'Coverage', dependencies: 'Dependency scan', secrets: 'Secret scan', sast: 'SAST' };
+// summarizeCheckSummary(text, {maxItems}) -> {passed, text, total, findings[, detail]}
+// From check-summary.json, the file the format, type-check, build and PR
+// title actions write (scripts/tool-findings.mjs, scripts/check-pr-title.mjs).
+export function summarizeCheckSummary(text, { maxItems = 25 } = {}) {
+  const j = JSON.parse(text);
+  if (!j || typeof j !== 'object' || typeof j.passed !== 'boolean' || typeof j.text !== 'string') {
+    throw new Error('missing passed/text — this does not look like a check summary');
+  }
+  const findings = Array.isArray(j.findings) ? j.findings : [];
+  const out = {
+    passed: j.passed,
+    text: shorten(j.text, 300),
+    total: Number.isInteger(j.total) ? j.total : findings.length,
+    findings: findings.slice(0, maxItems).map((f) => ({
+      file: f.file || null, line: Number.isInteger(f.line) ? f.line : null, rule: f.rule ? String(f.rule) : '', message: shorten(f.message ?? '', 200),
+    })),
+  };
+  // A failed build's log tail, for the AI review to explain.
+  if (typeof j.detail === 'string' && j.detail) out.detail = shorten(j.detail, 4096);
+  return out;
+}
+
+export const CHECK_TITLES = {
+  lint: 'Lint', format: 'Format', types: 'Type check', tests: 'Unit tests', coverage: 'Coverage', build: 'Build',
+  dependencies: 'Dependency scan', image: 'Image scan', secrets: 'Secret scan', sast: 'SAST', title: 'PR title',
+};
 
 // sanitize(text) -> text that is safe to post: HTML escaped, @mentions
 // defused, and markdown link/image targets dropped (so a manipulated model
@@ -203,7 +229,7 @@ export function sanitize(text) {
 
 export const cell = (text) => sanitize(text).replace(/\|/g, '\\|').replace(/\n/g, ' ');
 
-// checkStatuses(checks) -> {lint, tests, coverage, dependencies, secrets, sast}, each
+// checkStatuses(checks) -> {lint, tests, coverage, ... every CHECK_KEYS key}, each
 // {state, text}. state: pass | warn | fail | skipped | nodata. Derived from the
 // real outputs, never from the model.
 export function checkStatuses(checks) {
@@ -260,6 +286,23 @@ export function checkStatuses(checks) {
       // Findings below fail_on don't fail the job: show them as a warning.
       : { state: job(a) === 'failure' ? 'fail' : 'warn', text: `${a.data.total} finding(s): ${parts}` };
   } else out.sast = noData(a);
+
+  // The image scan reads osv-scanner JSON, like the dependency scan.
+  const im = checks.image ?? notRun;
+  if (im.data) {
+    const parts = DEP_SEVERITIES.filter((sv) => im.data.counts[sv] > 0).map((sv) => `${im.data.counts[sv]} ${sv.toLowerCase()}`).join(', ');
+    out.image = im.data.total === 0
+      ? { state: 'pass', text: 'no known vulnerabilities in the image' }
+      : { state: job(im) === 'failure' ? 'fail' : 'warn', text: `${im.data.total} vulnerable finding(s) in the image: ${parts}` };
+  } else out.image = noData(im);
+
+  // check-summary.json checks: the action wrote its own one-line verdict.
+  for (const key of ['format', 'types', 'build', 'title']) {
+    const g = checks[key] ?? notRun;
+    if (g.data) {
+      out[key] = { state: g.data.passed && job(g) !== 'failure' ? 'pass' : 'fail', text: g.data.text };
+    } else out[key] = noData(g);
+  }
   return out;
 }
 
@@ -296,11 +339,12 @@ function loadCheck(jobResult, file, parse) {
 }
 
 // The files each check's composite action uploads, in preference order.
-const TEST_FILES = ['jest-results.json', 'vitest-results.json', 'pytest-results.xml'];
+const TEST_FILES = ['jest-results.json', 'vitest-results.json', 'pytest-results.xml', 'flutter-results.xml', 'unity-results.xml'];
 const COVERAGE_FILES = ['lcov.info', 'coverage-summary.json', 'coverage.xml'];
+const SUMMARY_FILE = ['check-summary.json'];
 
 // loadChecks({results, dirs, threshold, changedFiles}) ->
-//   {lint, tests, coverage, dependencies, secrets, sast}, each {jobResult, data, error}
+//   {lint, tests, ... every CHECK_KEYS key}, each {jobResult, data, error}
 // results: each job's result (success | failure | cancelled | skipped).
 // dirs: where each check's downloaded artifact lives (a missing dir is fine:
 // the check then has no data, and its status says so).
@@ -312,6 +356,11 @@ export function loadChecks({ results, dirs, threshold, changedFiles = [] }) {
     dependencies: loadCheck(results.dependencies, firstExisting(dirs.dependencies, ['osv-results.json']), (t) => summarizeDependencies(t)),
     secrets: loadCheck(results.secrets, findSarif(dirs.secrets), (t) => summarizeSecrets(t)),
     sast: loadCheck(results.sast, firstExisting(dirs.sast, ['sast-findings.json']), (t) => summarizeSast(t)),
+    format: loadCheck(results.format, firstExisting(dirs.format, SUMMARY_FILE), (t) => summarizeCheckSummary(t)),
+    types: loadCheck(results.types, firstExisting(dirs.types, SUMMARY_FILE), (t) => summarizeCheckSummary(t)),
+    build: loadCheck(results.build, firstExisting(dirs.build, SUMMARY_FILE), (t) => summarizeCheckSummary(t)),
+    image: loadCheck(results.image, firstExisting(dirs.image, ['osv-results.json']), (t) => summarizeDependencies(t)),
+    title: loadCheck(results.title, firstExisting(dirs.title, SUMMARY_FILE), (t) => summarizeCheckSummary(t)),
   };
 }
 
@@ -319,15 +368,29 @@ export function loadChecks({ results, dirs, threshold, changedFiles = [] }) {
 // Blocking decision (CI Result)
 // ---------------------------------------------------------------------------
 
-export const CHECK_KEYS = ['lint', 'tests', 'coverage', 'dependencies', 'secrets', 'sast'];
+// Table order: code quality, tests and build, then the scans, then the title.
+export const CHECK_KEYS = ['lint', 'format', 'types', 'tests', 'coverage', 'build', 'dependencies', 'image', 'secrets', 'sast', 'title'];
+
+// The checks added after the first six (v1.5.0). A caller that passes the
+// older flags only has these off (see llm-review.mjs's enabledFromEnv).
+export const LATER_KEYS = ['sast', 'format', 'types', 'build', 'image', 'title'];
+
+// Opt-in checks (all default off): their table row is shown only when the
+// check is turned on, so a repo that uses none of them sees the same table as
+// before they existed.
+export const OPT_IN_KEYS = ['format', 'types', 'build', 'image', 'title'];
 
 // The env-var prefix each check's workflow inputs use: <PREFIX>_ENABLED,
 // <PREFIX>_RESULT and <PREFIX>_DIR (read by ci-result.mjs and llm-review.mjs).
-export const ENV_PREFIX = { lint: 'LINT', tests: 'UNIT_TEST', coverage: 'COVERAGE', dependencies: 'DEPENDENCY_SCAN', secrets: 'SECRET_SCAN', sast: 'SAST' };
+export const ENV_PREFIX = {
+  lint: 'LINT', tests: 'UNIT_TEST', coverage: 'COVERAGE', dependencies: 'DEPENDENCY_SCAN', secrets: 'SECRET_SCAN', sast: 'SAST',
+  format: 'FORMAT_CHECK', types: 'TYPE_CHECK', build: 'BUILD_CHECK', image: 'IMAGE_SCAN', title: 'PR_TITLE',
+};
 
 // The checks enable_skip_unchanged may skip on a PR that changes only
-// skip-listed files. The secret, dependency and SAST scans are never skipped.
-export const SKIPPABLE_KEYS = ['lint', 'tests', 'coverage'];
+// skip-listed files: the ones that read only code. The scans (secret,
+// dependency, SAST, image) and the PR title check are never skipped.
+export const SKIPPABLE_KEYS = ['lint', 'format', 'types', 'tests', 'coverage', 'build'];
 
 export const UNNEEDED_TEXT = 'not needed: only skip-listed files changed (docs, images, …)';
 

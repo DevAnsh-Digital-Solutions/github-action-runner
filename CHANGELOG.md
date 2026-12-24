@@ -6,6 +6,200 @@ tag `v1` points at the latest `v1.x.y` (see
 
 ---
 
+## Unreleased — five opt-in checks: format, types, build, image, PR title
+
+Additive: five new checks, **all off by default**, so nothing changes for a
+repo that doesn't turn them on (CI Result shows no row for a check that is
+off). Each is its own composite action and its own job in `central-ci.yml`.
+Built on the same branch as Flutter and Unity; **not yet validated on GitHub
+Actions** (see *Validation status*).
+
+- **Format check** (`enable_format_check`, `.github/actions/format/`):
+  Prettier (js/ts), `ruff format --check` (python), `dart format
+  --set-exit-if-changed` (flutter), `dotnet format whitespace --folder
+  --verify-no-changes` (unity, via actions/setup-dotnet). Lists the files
+  and the command that fixes them; a formatter that exits with any other
+  code (parse error, bad config) is a crash, not a pass.
+- **Type check** (`enable_type_check`, `python_type_checker`,
+  `.github/actions/type-check/`): `tsc --noEmit` (ts, needs `tsconfig.json`),
+  mypy or pyright (python; auto-detected, both installed = asks you to
+  choose). js, flutter and unity refuse with the reason and the flag.
+  Errors are annotated on the changed lines.
+- **Build check** (`enable_build_check`, `build_command`,
+  `flutter_build_target`, `unity_build_target`, `.github/actions/build/`):
+  the `build` script (js/ts), `pip wheel .` (python), `flutter build apk
+  --debug` or `web` (flutter), `game-ci/unity-builder` v4.8.2 (unity, same
+  license secrets as the tests). The summary has the last 40 lines of the
+  build output.
+- **Container image scan** (`enable_image_scan`, `image_dockerfile`,
+  `image_context`, `image_target`, `image_severity_threshold`,
+  `.github/actions/image-scan/`): `docker build` (never pushed; falls back
+  to the classic builder when buildx is missing), `docker save`, then
+  osv-scanner v2.5.1 (same pinned checksum as the dependency scan) on the
+  image archive. SARIF uploaded with category `image-scan`. Blocks at HIGH
+  by default. Needs `security-events: write` (already in the four required
+  permission lines).
+- **PR title check** (`enable_pr_title_check`, `pr_title_types`,
+  `.github/actions/pr-title/`): Conventional Commits `type(scope)!: subject`.
+  The title is passed through an environment variable to a file, never into
+  a shell command. Passes (and says so) on non-PR events. Re-runs on a
+  title edit only if the consumer's trigger includes `edited`.
+- New scripts `scripts/tool-findings.mjs` (parsers for prettier, ruff
+  format, dart format, dotnet format, tsc, mypy and pyright output) and
+  `scripts/check-pr-title.mjs`. CI Result and the AI review read the new
+  checks' results; the AI review's sections are now *Lint, format and
+  types*, *Unit tests and build*, and *Security (dependencies, image,
+  secrets and code scan)*.
+
+**Validation status**
+- Done: `tests/test_tool-findings.mjs` (13 tests, parsers fed real tool
+  output), `tests/test_check-pr-title.mjs` (8), five new CI Result tests
+  (rows hidden when off, row order, image row, bad flag value, docs-only
+  skip). All 14 test files pass; actionlint passes; shellcheck passes on
+  all 80 composite steps.
+- Done locally by running the actions' own `run:` steps against real tools:
+  format (Prettier 3, ruff 0.17, dart format, dotnet format 8 in Docker:
+  findings, clean, missing tool, parse error = crash); type check (tsc 5,
+  mypy, pyright: findings and clean; both installed; bad checker name;
+  js/flutter/unity refused); build (ts build script pass/fail, no build
+  script, multi-line `build_command`, python wheel, no pyproject, flutter
+  web pass/fail, flutter package refused); image scan (a vulnerable
+  python:3.12-alpine image at HIGH and CRITICAL, a Dockerfile that fails);
+  PR title (valid, invalid, wrong case, injection-like, push event, bad
+  types list).
+- **Not done:** any run on GitHub Actions; the Unity build (needs a license);
+  the image scan's upload-sarif step and a passing (clean) image; an
+  `actions/setup-dotnet` run. Needs a pre-release tag and a consumer PR with
+  each check green and deliberately failing.
+
+---
+
+## Unreleased — Unity support (phase 4)
+
+Additive: `language: unity`, which was accepted before but stopped every
+check with "not yet implemented", now runs **unit tests, coverage, the secret
+scan and SAST** (C# scripts). New optional inputs and four new optional
+secrets; no new permissions. Nothing changes for js/ts/python/flutter repos.
+Built on the same branch as Flutter (phase 3) **before Flutter was reviewed**,
+at the developer's request, so CLAUDE.md's "one phase at a time" rule was not
+followed here: review both phases together. **Not yet validated on GitHub
+Actions** (see *Validation status*).
+
+- **Setup** installs nothing for Unity: it checks for `Assets/`,
+  `Packages/manifest.json` and `ProjectSettings/ProjectVersion.txt`, reads
+  the editor version, and warns if `Library/` is committed.
+- **Unit tests** run in the Unity Editor via `game-ci/unity-test-runner`,
+  pinned to the **v4.3.3** commit. v4.4+ download a separate game-ci CLI
+  binary at run time (`cliVersion: latest` by default), which a SHA pin would
+  not cover, so they are deliberately not used. The result files
+  (`<mode>-results.xml`, NUnit 3) are converted by the new
+  `scripts/nunit-to-junit.mjs` into `unity-results.xml`, so Unity results get
+  the same summary, annotations, CI Result row and AI review input as pytest
+  and flutter. The verdict is read from those files, not from game-ci's exit
+  status: a missing result file for a test mode (license, Docker or compile
+  failure) or a run with no tests is a clear setup error, never a pass or a
+  test failure. game-ci's own check run is turned off (`githubToken: ''`),
+  because it needs `checks: write`. `Library/` is cached (actions/cache,
+  keyed on Assets/Packages/ProjectSettings) when `enable_cache` is on.
+  New inputs: **`unity_test_mode`** (`all` | `editmode` | `playmode`) and
+  **`unity_coverage_options`** (strictly validated, as it reaches the editor
+  command line). New secrets: **`unity_email`**, **`unity_password`**,
+  **`unity_license`** (Personal) or **`unity_serial`** (Plus/Pro), passed
+  only to the Unit Test job. A missing secret fails early and names it.
+- **Coverage** reads the Code Coverage package's lcov report (`Cobertura.xml`
+  as a fallback), which the unit-test action copies to `coverage/`. Needs
+  `com.unity.testtools.codecoverage` 1.2 or later.
+- **SAST** runs Semgrep CE with `p/csharp` (27 rules) on the C# scripts.
+- **Lint** and **dependency scan** hard-fail as *not available* (not "not
+  yet implemented"), with the flag to turn off. Lint: no `.csproj`/`.sln`
+  exists outside the Unity Editor. Dependency scan: Unity packages are not
+  in any OSV ecosystem.
+- New starter template `templates/ci-unity.yml` and guide
+  `docs/consumers/unity.md`.
+
+**Validation status**
+- Done: `tests/test_nunit-to-junit.mjs` (11 tests) plus a CI Result case
+  reading `unity-results.xml`. The converter was written against the NUnit 3
+  format and checked against game-ci v4.3.3's `run_tests.sh` (file names,
+  container path `/github/workspace`, exit code 2 = tests failed). **Not yet
+  checked against a result file from a real Unity run.**
+- Done locally by running the actions' own `run:` steps: setup (good project;
+  bad editor version, no `Assets/`, no manifest rejected); input validation
+  (bad test mode and injected coverage options rejected); every license secret
+  combination; result handling for all pass, a failing PlayMode test, no
+  result files, one mode missing, no tests, a non-NUnit file, lcov and
+  Cobertura coverage, and no coverage report; coverage resolve; lint and
+  dependency scan refusing Unity; SAST with `p/csharp` on a C# fixture
+  (Semgrep 1.188.0 found insecure `BinaryFormatter` use: WARNING, so it
+  passes at `fail_on: ERROR` and fails at `WARNING`).
+- Done: `actionlint` and `shellcheck` (all composite-action bash steps) clean.
+- **Not done:** any run with the real Unity Editor: game-ci's Docker run,
+  license activation, real NUnit and Code Coverage output, the `Library/`
+  cache, and disk space on a GitHub-hosted runner. Needs a Unity consumer
+  repo, Unity license secrets, and the internal refs pinned to a pre-release
+  tag.
+
+---
+
+## Unreleased — Flutter support (phase 3)
+
+Additive: `language: flutter`, which was accepted before but stopped every
+check with "not yet implemented", now runs lint, unit tests, coverage, the
+dependency scan and the secret scan. Two new optional inputs; no new
+permissions or secrets. Nothing changes for js/ts/python repos. **Not yet
+validated on a real consumer repo** (see *Validation status*). SAST still
+hard-fails for Flutter as not yet implemented.
+
+- **Setup** installs the Flutter SDK with `subosito/flutter-action` (pinned
+  to the v2.24.0 commit) and runs `flutter pub get --enforce-lockfile`, so CI
+  uses exactly the versions `pubspec.lock` pins. `pubspec.yaml` and a
+  committed `pubspec.lock` are required. New inputs **`flutter_version`**
+  (default empty: the latest release on the channel) and
+  **`flutter_channel`** (default `stable`), both strictly validated because
+  flutter-action splices them into a shell command. With `enable_cache`, the
+  SDK and the pub cache are cached; the pub cache key includes
+  `pubspec.lock`'s hash (flutter-action's default key ignores it).
+- **Lint** runs `dart analyze --format=machine`. The new
+  `scripts/dart-analyze-to-sarif.mjs` converts it to SARIF, so findings get
+  the same table, annotations, code-scanning upload, CI Result row and AI
+  review input as ESLint and ruff. Errors fail the check; warnings fail it
+  only with the lint action's `fail_on: warning` (not exposed by
+  `central-ci.yml`, so `error` there); infos never do.
+- **Unit tests** run `flutter test --coverage --file-reporter json:...`. The
+  new `scripts/flutter-json-to-junit.mjs` converts the report to JUnit XML
+  (`flutter-results.xml`), so it is summarized like pytest's and read by CI
+  Result and the AI review. A test file that doesn't compile counts as a
+  failed test, with the compiler error as its message. No `*_test.dart`
+  under `test/` fails clearly (flutter test exits 1 for this too, like a
+  test failure).
+- **Coverage** reads `coverage/lcov.info` with the existing lcov parser.
+- **Dependency scan** runs osv-scanner on `pubspec.lock` (Pub ecosystem).
+- **Secret scan** needed no change (language-independent).
+- New starter template `templates/ci-flutter.yml` (no SAST).
+
+**Validation status**
+- Done: unit tests for both new scripts (`tests/test_dart-analyze-to-sarif.mjs`,
+  `tests/test_flutter-json-to-junit.mjs`) plus a CI Result case reading
+  `flutter-results.xml`. Both converters were written against real output
+  from Flutter 3.47.3 / Dart 3.13.3.
+- Done locally, against a real `flutter create` package, by running the
+  actions' own `run:` steps: setup (valid inputs; injected and unknown
+  `flutter_version`/`flutter_channel` rejected; missing `pubspec.lock`
+  rejected); lint clean, warnings-only (passes with `fail_on: error`, fails
+  with `warning`) and a real error; tests passing, a failing test, a test file
+  that doesn't compile, and no tests; coverage 100% (pass) and 40% vs 80%
+  (fail); osv-scanner v2.5.1 reading `pubspec.lock` (26 packages, 0 findings).
+- Done: `actionlint` (workflows and templates) and `shellcheck` (all 59
+  composite-action bash steps and the shell scripts) clean locally.
+- **Not done:** a run on GitHub Actions. Needs a Flutter consumer repo (none
+  exists yet) with a green PR and a deliberately failing PR per check, and
+  the internal refs pinned to a pre-release tag (e.g. `v1.6.0-rc.1`). Not
+  yet seen on a real run: `subosito/flutter-action` install and caching, the
+  `PUB-CACHE-HIT` output, and a dependency-scan finding on a vulnerable Pub
+  package.
+
+---
+
 ## v1.5.0 — 2026-12-07 — SAST (Semgrep Community Edition)
 
 Released from `v1.5.0-rc.2` with no code changes; only the internal refs moved

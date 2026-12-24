@@ -13,6 +13,11 @@ the checks you want, and get:
 | **Dependency scan** | Looks for known security holes in your packages | a HIGH or CRITICAL one is found |
 | **Secret scan** | Looks for passwords and keys committed by mistake | anything is found |
 | **SAST** (optional) | Reads your code for insecure patterns such as command injection and weak crypto (Semgrep) | an **ERROR**-level finding is found (lower levels are shown, never block) |
+| **Format check** (optional) | Checks files are formatted (Prettier, `ruff format`, `dart format`, `dotnet format`) | a file is not formatted |
+| **Type check** (optional) | Checks types without running the code (`tsc --noEmit`, mypy or pyright) | a type error is found |
+| **Build check** (optional) | Builds or packages the project, to catch code that passes tests but doesn't build | the build fails |
+| **Container image scan** (optional) | Builds your Docker image and looks for known security holes in it | a HIGH or CRITICAL one is found |
+| **PR title check** (optional) | Checks the PR title follows `type: subject` (`feat: …`, `fix: …`) | the title doesn't match |
 | **AI review** (optional) | An AI model explains the results above and reviews the code in a PR comment | **never** — it only comments |
 
 All the check logic lives here, so every repo gets the same behaviour, and fixes
@@ -48,7 +53,8 @@ Check this first. If any row says **No**, the CI will not run for you.
 | A repo **outside the org** (personal account, another org, a fork in your account) | ✅ Yes | Any repo can call a public workflow. It runs on your Actions minutes with your own secrets. |
 | Written in **JavaScript / TypeScript** | ✅ Yes | `language: js` or `ts` |
 | Written in **Python** | ✅ Yes | `language: python` |
-| Written in **Flutter / Unity** | ❌ Not yet | Accepted as a value, but every check stops with "not yet implemented". |
+| Written in **Flutter** (app or package) | ✅ Yes | `language: flutter`. Lint, tests, coverage, dependency scan and secret scan; **no SAST yet** (leave `enable_sast` off) |
+| Written in **Unity** | ✅ Yes | `language: unity`. Unit tests (in the real Unity Editor), coverage, secret scan and SAST on your C# scripts; **no lint or dependency scan** (turn them off). Needs Unity license secrets ([guide](docs/consumers/unity.md)) |
 | Using **self-hosted Windows / macOS / ARM** runners | ❌ No | The tools are Linux x64 only. Use the default `ubuntu-latest`. |
 | A **monorepo** (project in a subfolder) | ✅ Yes | Set `working_dir` (see [Scenario 7](#scenario-7-project-in-a-subfolder-monorepo)). |
 
@@ -108,9 +114,14 @@ change the lines marked `CHANGE ME`.
 | TypeScript | [templates/ci-ts.yml](templates/ci-ts.yml) |
 | JavaScript | [templates/ci-js.yml](templates/ci-js.yml) |
 | Python | [templates/ci-python.yml](templates/ci-python.yml) |
+| Flutter | [templates/ci-flutter.yml](templates/ci-flutter.yml) |
+| Unity | [templates/ci-unity.yml](templates/ci-unity.yml) |
 
 Want something smaller? Every scenario below is a complete `ci.yml`. Change
-`language:` to `js`, `ts` or `python`.
+`language:` to `js`, `ts`, `python` or `flutter` (Flutter: leave SAST off). For
+Unity, start from [templates/ci-unity.yml](templates/ci-unity.yml) or
+[docs/consumers/unity.md](docs/consumers/unity.md): it needs license secrets
+and has no lint or dependency scan.
 
 | # | Scenario | Lint | Tests | Coverage | Dep. scan | Secret scan | AI review |
 |---|---|:-:|:-:|:-:|:-:|:-:|:-:|
@@ -672,8 +683,42 @@ The CI uses **your** tools at **your** versions; it never installs extra ones.
 | coverage | `pytest-cov` installed, and `[tool.coverage.run] source = ["src"]` |
 | dependency scan | exact versions (`==`) for **every** package, e.g. from `pip freeze`, or a `poetry.lock` / `Pipfile.lock` |
 
-**SAST** (both languages) needs nothing from your project: no lockfile, no
-installed dependencies, no config. Semgrep reads the source files.
+**Flutter** (an app or a package)
+
+| For | You need |
+|---|---|
+| any check | `pubspec.yaml` and a committed `pubspec.lock` (run `flutter pub get` and commit it; CI installs with `--enforce-lockfile`) |
+| lint | nothing extra. `dart analyze` reads your `analysis_options.yaml` (the one `flutter create` makes includes `package:flutter_lints`) |
+| unit tests | at least one `*_test.dart` file under `test/`, with `flutter_test` in `dev_dependencies` |
+| coverage | nothing extra: `flutter test --coverage` writes `coverage/lcov.info` |
+| dependency scan | the committed `pubspec.lock` |
+
+Pin the Flutter version with `flutter_version` (e.g. `'3.27.1'`). Left empty,
+CI installs the latest release on `flutter_channel`, so a new Flutter release
+can change lint findings or test results without any change on your side.
+
+Lint fails on analyzer **errors** (code that would not compile, wrong types).
+Analyzer **warnings** (unused imports, dead code) and **infos** (lint-rule
+hints) are listed in the log and the `lint-sarif` artifact but do not fail
+the check.
+
+**Unity**
+
+| For | You need |
+|---|---|
+| any check | `Assets/`, `Packages/manifest.json` and `ProjectSettings/ProjectVersion.txt` (tests run with the editor version it names) |
+| unit tests | tests in a Unity Test Framework test assembly, and the license secrets `UNITY_EMAIL`, `UNITY_PASSWORD` plus `UNITY_LICENSE` (Personal) or `UNITY_SERIAL` (Plus/Pro), passed in the `secrets:` block |
+| coverage | the Code Coverage package `com.unity.testtools.codecoverage` 1.2 or later |
+| lint, dependency scan | not available: set `enable_lint: false` and `enable_dependency_scan: false` |
+
+Tests run in the real Unity Editor, in [game-ci](https://game.ci)'s Docker
+image, so the first run takes a while: it downloads the editor image and
+imports the project. Later runs restore the cached `Library/` folder. Full
+guide: [docs/consumers/unity.md](docs/consumers/unity.md).
+
+**SAST** (JS/TS, Python and Unity) needs nothing from your project: no lockfile, no
+installed dependencies, no config. Semgrep reads the source files. Flutter
+has no SAST yet.
 
 A minimal Python `pyproject.toml` that works:
 
@@ -783,6 +828,50 @@ write `enable_sast: true` to turn it on.
   the version check are off. Semgrep itself is installed from a lock file with
   a SHA-256 for every package.
 
+### Extra checks: format, types, build, image, PR title
+
+Five more checks, **all off by default**. Turn on only the ones you want; each
+is its own job and its own row in CI Result (a check that is off has no row).
+
+```yaml
+    with:
+      language: ts
+      enable_format_check: true
+      enable_type_check: true
+      enable_build_check: true
+      enable_image_scan: true        # needs a Dockerfile
+      enable_pr_title_check: true
+```
+
+| Check | What runs | Your project needs | Fails when |
+|---|---|---|---|
+| Format | JS/TS: `prettier --check .`; Python: `ruff format --check .`; Flutter: `dart format --set-exit-if-changed .`; Unity: `dotnet format whitespace --folder --verify-no-changes` | JS/TS: `prettier` in devDependencies; Python: `ruff` in your dependencies | a file is not formatted. The summary lists the files and the command to fix them |
+| Type check | TS: `tsc --noEmit -p tsconfig.json`; Python: mypy or pyright, whichever is installed | TS: `typescript` in devDependencies and a `tsconfig.json`; Python: `mypy` or `pyright` in your dependencies | a type error is found. Errors are marked on the changed lines |
+| Build | JS/TS: `npm run build` (or pnpm/yarn); Python: `pip wheel .`; Flutter: `flutter build apk --debug` if there is an `android/` folder, else `flutter build web`; Unity: a player build via game-ci | JS/TS: a `build` script; Python: `pyproject.toml` or `setup.py`; Unity: the same license secrets as the tests | the build exits non-zero. The summary has the last 40 lines of its output |
+| Container image scan | `docker build` (never pushed), then osv-scanner on the image | a `Dockerfile` (`image_dockerfile`, relative to `working_dir`) | a HIGH or CRITICAL vulnerability is found (`image_severity_threshold`) |
+| PR title | A Conventional Commits check: `type(scope)!: subject` | nothing | the title doesn't match, or uses a type not in `pr_title_types` |
+
+- **Not every language has every check.** Type check refuses `js` (use `ts`
+  with `allowJs` and `checkJs`), `flutter` (`dart analyze` in the lint check
+  already fails on type errors) and `unity` (the editor compiles C# during the
+  tests and the build). The message says which flag to turn off.
+- **Python with both mypy and pyright installed** stops and asks you to choose:
+  set `python_type_checker: mypy` or `pyright`. mypy and pyright read their
+  own config (`[tool.mypy]`, `pyrightconfig.json` or `[tool.pyright]`).
+- **Build command.** Set `build_command` to run your own (for example
+  `npm run build:prod` or `python -m compileall -q src`). For Flutter,
+  `flutter_build_target` picks `apk`, `appbundle` or `web`; for Unity,
+  `unity_build_target` picks the platform (default `StandaloneLinux64`).
+- **Image scan scope.** It scans the image's OS packages (apk, apt) and the
+  language packages installed in it. A finding in the base image is fixed by
+  moving `FROM` to a newer tag. Use `image_target` for a multi-stage build.
+- **PR title.** Runs on `pull_request` events only (on a push it passes and
+  says so). The Notion ticket comment already reads this `feat:` / `fix:` prefix. To
+  re-check after a title edit, add `edited` to your trigger:
+  `on: pull_request: types: [opened, synchronize, reopened, edited]`.
+- A tool that crashes (a syntax error the formatter can't parse, a broken
+  config, a missing tool) fails with a message saying so, never as a pass.
+
 ### Skip docs-only PRs
 
 A PR that only changes a README or other docs can skip lint, unit tests and
@@ -847,7 +936,7 @@ Everything goes under `with:` in your `ci.yml`.
 
 | Setting | Default | What it does |
 |---|---|---|
-| `language` | *required* | `js`, `ts` or `python` |
+| `language` | *required* | `js`, `ts`, `python`, `flutter` or `unity` |
 | `working_dir` | `.` | Folder of your project inside the repo |
 | `enable_lint` | `true` | Lint check on/off |
 | `enable_unit_test` | `true` | Unit tests on/off |
@@ -856,10 +945,28 @@ Everything goes under `with:` in your `ci.yml`.
 | `enable_secret_scan` | `true` | Secret scan on/off |
 | `enable_sast` | `false` | SAST (Semgrep) on/off. Off by default: turn it on for PRs into `main` / `release/*` and a nightly run ([how](#sast-code-scan)) |
 | `sast_fail_on` | `ERROR` | Lowest Semgrep severity that fails SAST: `ERROR`, `WARNING` or `INFO` |
-| `sast_rulesets` | per language (`p/javascript p/nodejs`, `p/typescript p/nodejs`, `p/python`) | Semgrep rulesets, comma or space separated: registry ids, or rule files/folders in your repo. No URLs |
+| `sast_rulesets` | per language (`p/javascript p/nodejs`, `p/typescript p/nodejs`, `p/python`, `p/csharp` for Unity) | Semgrep rulesets, comma or space separated: registry ids, or rule files/folders in your repo. No URLs |
 | `sast_exclude_paths` | none | Extra globs SAST should not scan (comma or newline separated) |
 | `coverage_threshold` | `80` | Minimum % of lines your tests must run |
 | `python_version` | `3.12` | Python version (Python projects only) |
+| `flutter_version` | *empty: latest on the channel* | Flutter version (Flutter projects only), e.g. `3.27.1`, or `3.x` for the latest 3 release. Pin it for reproducible CI |
+| `flutter_channel` | `stable` | Flutter release channel (Flutter projects only): `stable`, `beta`, `main` or `master` |
+| `unity_test_mode` | `all` | Unity projects only: `all` (EditMode and PlayMode), `editmode` or `playmode` |
+| `unity_coverage_options` | `generateAdditionalMetrics;generateAdditionalReports;assemblyFilters:+<assets>` | Unity projects only: Code Coverage options. Keep `generateAdditionalReports` (it writes the report the coverage check reads) |
+| `enable_format_check` | `false` | Format check on/off ([what it runs](#extra-checks-format-types-build-image-pr-title)) |
+| `enable_type_check` | `false` | Type check on/off (TS and Python) |
+| `python_type_checker` | `auto` | Python only: `auto` (whichever of mypy / pyright is installed), `mypy` or `pyright` |
+| `enable_build_check` | `false` | Build check on/off |
+| `build_command` | *empty: per language* | Your own build command (runs in `working_dir`) |
+| `flutter_build_target` | `auto` | Flutter only: `auto` (`apk` if `android/` exists, else `web`), `apk`, `appbundle` or `web` |
+| `unity_build_target` | `StandaloneLinux64` | Unity only: the platform to build |
+| `enable_image_scan` | `false` | Container image scan on/off |
+| `image_dockerfile` | `Dockerfile` | Dockerfile path, relative to `working_dir` |
+| `image_context` | `.` | Docker build context, relative to `working_dir` |
+| `image_target` | *empty* | Stage to build in a multi-stage Dockerfile |
+| `image_severity_threshold` | `HIGH` | Lowest severity that fails the image scan: `LOW`, `MEDIUM`, `HIGH` or `CRITICAL` |
+| `enable_pr_title_check` | `false` | PR title check on/off |
+| `pr_title_types` | `feat,fix,docs,style,refactor,perf,test,build,ci,chore,revert` | Allowed title types, comma separated |
 | `enable_cache` | `true` | Reuse installed dependencies from earlier jobs and runs when nothing changed ([how](#dependency-caching)) |
 | `enable_skip_unchanged` | `false` | On a PR that changes only skip-listed files, skip lint, unit tests and coverage ([how](#skip-docs-only-prs)) |
 | `skip_unchanged_paths` | root Markdown and licence, Markdown and images in `docs/`, templates | Files that cannot affect lint, tests or coverage (comma-separated globs, repo-root relative; leading `/` = root only). Test folders never skip |
@@ -880,7 +987,9 @@ Everything goes under `with:` in your `ci.yml`.
 | `llm_timeout_seconds` | `120` | How long to wait for the AI |
 | `llm_max_output_tokens` | `4096` | Reply length limit (used by Anthropic only) |
 
-**Secret:** `ai_token` — only needed for the AI review.
+**Secrets:** `ai_token`, only needed for the AI review. `unity_email`,
+`unity_password`, and `unity_license` or `unity_serial`, only needed for Unity
+unit tests and the Unity build check ([how](docs/consumers/unity.md#the-unity-license)).
 
 **Fixed for now** (not changeable from `ci.yml` yet): ESLint fails on errors
 only (not warnings); the dependency scan blocks on HIGH and CRITICAL; tests and
@@ -894,8 +1003,24 @@ coverage files are auto-detected; Node.js 20; Python dev extra `dev`.
 |---|---|---|
 | *"workflow was not found"* and **no jobs run** | A typo in the `uses:` path or tag | Copy the `uses:` line from a [scenario](#3-pick-your-scenario-copy-paste) |
 | *"… is not allowed to be used"* and **no jobs run** | Your repo or org limits which actions may run | See Step 1 of [setup](#2-first-time-setup-5-steps) |
-| `unsupported language '…'` | Typo in `language` | Use `js`, `ts` or `python` |
-| `language 'flutter' is not yet implemented` | Not built yet | Turn the check off or wait for that phase |
+| `unsupported language '…'` | Typo in `language` | Use `js`, `ts`, `python`, `flutter` or `unity` |
+| `lint is not available for unity` / `dependency scan is not available for unity` | Unity has no tool for these checks | Set `enable_lint: false` / `enable_dependency_scan: false` |
+| `Unity license secrets are missing: …` | A Unity secret isn't set or isn't passed in the `secrets:` block (or the PR comes from a fork, which gets no secrets) | Add the named secrets and map them ([how](docs/consumers/unity.md#the-unity-license)) |
+| `the Unity … test run wrote no result file` | The editor never reached the tests: license activation failed, C# compile errors, or a Docker problem | Read the *Run Unity tests* step's log. With `unity_test_mode: all` and only one kind of test, set the mode you use |
+| `the Unity Test Framework ran no tests` | No tests in a test assembly for that mode | Add tests, or set `unity_test_mode` |
+| `language 'flutter' is not yet implemented` (SAST job) | SAST has no Flutter support yet | Set `enable_sast: false` |
+| `no pubspec.lock in …` | Flutter project without a committed lockfile | Run `flutter pub get` and commit `pubspec.lock` |
+| `'flutter pub get --enforce-lockfile' failed` | `pubspec.lock` no longer matches `pubspec.yaml` | Run `flutter pub get` locally and commit the updated `pubspec.lock` |
+| `no Flutter tests found` | No `*_test.dart` under `test/` | Add a test, or turn unit tests and coverage off |
+| `Prettier is not installed in …` / `required command 'ruff' not found` (Format job) | The formatter isn't in your dependencies | Add `prettier` to devDependencies (or `ruff` to your requirements) and commit the lockfile |
+| Format check says *crash*: *exited with code 2 without a list of unformatted files* | The formatter couldn't parse a file (a syntax error, or a broken JSON/YAML file), or its config is invalid | Read the *Run formatter* step; fix the file, or add it to `.prettierignore` |
+| `both mypy and pyright are installed … ambiguous` | Both type checkers are in your dependencies | Set `python_type_checker: mypy` or `pyright` |
+| `type check is not available for js / flutter / unity` | That language has no separate type checker here | Set `enable_type_check: false` (the message says what covers it instead) |
+| `package.json … has no "build" script` | Build check on, nothing to build | Add a `build` script, set `build_command`, or turn the check off |
+| `no android/ or web/ folder …` (Build job) | A Flutter package, not an app | Set `flutter_build_target` / `build_command`, or turn the build check off |
+| `the Docker image did not build` | The Dockerfile fails to build on a clean runner | Read the end of the build output in the job summary |
+| Image scan finds issues in packages you never installed | They come from the base image | Move `FROM` to a newer (or slimmer) tag |
+| `The pull request title is …` | The title isn't `type: subject` with an allowed type | Edit the title, then re-run the job (or add `edited` to your trigger so it re-runs by itself) |
 | `enable_coverage requires enable_unit_test` | Coverage on, tests off | Turn tests on, or coverage off |
 | `no lockfile found` | No lockfile committed | Commit `package-lock.json` / `pnpm-lock.yaml` / `yarn.lock` |
 | `no Python dependency file found` | No `requirements.txt` / `pyproject.toml` | Commit the file the message names |
@@ -1003,6 +1128,8 @@ jobs that start together in the very first run still each install once.
 | npm workspaces, or a `package.json` with `prepare` / `postinstall` / other install scripts | npm's download cache | Same lockfile | `npm ci` runs (so your scripts run), but doesn't re-download |
 | pnpm, yarn | The download store | Same lockfile (an older one is used too, as a head start) | Install runs, but doesn't re-download |
 | Python | The virtualenv | Every `requirements*.txt` / `constraints*.txt` / `pyproject.toml`, pip extras, OS, exact Python version **and week** are identical | `pip install` is skipped |
+| Flutter | The Flutter SDK, and the pub package cache | SDK: same channel and version. Packages: same `pubspec.lock` and Flutter version | The SDK isn't downloaded; `flutter pub get` still runs but doesn't re-download |
+| Unity | The project's `Library/` folder (Unity's import cache), in the Unit Test job only | Same `Assets/`, `Packages/` and `ProjectSettings/` (an older one is used too, as a head start) | The editor skips re-importing unchanged assets. The editor image still downloads every run |
 
 - **Safe by design:** a saved install is only skipped-to on an *exact* match,
   so a changed dependency file always installs fresh. Python saves are also
@@ -1021,14 +1148,19 @@ jobs that start together in the very first run still each install once.
 
 ### What each check uses
 
-| Check | JS / TS | Python | Notes |
-|---|---|---|---|
-| Lint | ESLint | `ruff check` | Uses your own config |
-| Unit tests | Jest or Vitest (auto-detected) | `pytest` | Failing tests are listed with their messages |
-| Coverage | lcov / Istanbul summary | `pytest-cov` | Gates on **lines**; branches are reported only |
-| Dependency scan | osv-scanner on the lockfile | osv-scanner on `requirements.txt` / `poetry.lock` / `Pipfile.lock` | Duplicate advisories are merged into one row; the failure message shows the fix command |
-| Secret scan | Gitleaks | Gitleaks | PRs: only the PR's commits. Push: history of the pushed commit. Values are always hidden |
-| SAST | Semgrep CE (`p/javascript`, `p/typescript`, `p/nodejs`) | Semgrep CE (`p/python`) | Off by default. Blocks on ERROR. Needs no installed dependencies. Source lines are removed from the stored SARIF |
+| Check | JS / TS | Python | Flutter | Unity | Notes |
+|---|---|---|---|---|---|
+| Lint | ESLint | `ruff check` | `dart analyze` (converted to SARIF) | Not available | Uses your own config |
+| Unit tests | Jest or Vitest (auto-detected) | `pytest` | `flutter test` | Unity Test Framework via game-ci (NUnit results converted to JUnit) | Failing tests are listed with their messages (Flutter: a test file that doesn't compile is listed as a failed test) |
+| Coverage | lcov / Istanbul summary | `pytest-cov` | `flutter test --coverage` (lcov) | Unity Code Coverage package (lcov or Cobertura) | Gates on **lines**; branches are reported only |
+| Dependency scan | osv-scanner on the lockfile | osv-scanner on `requirements.txt` / `poetry.lock` / `Pipfile.lock` | osv-scanner on `pubspec.lock` | Not available | Duplicate advisories are merged into one row; the failure message shows the fix command |
+| Secret scan | Gitleaks | Gitleaks | Gitleaks | Gitleaks | PRs: only the PR's commits. Push: history of the pushed commit. Values are always hidden |
+| SAST | Semgrep CE (`p/javascript`, `p/typescript`, `p/nodejs`) | Semgrep CE (`p/python`) | Not available yet | Semgrep CE (`p/csharp`) | Off by default. Blocks on ERROR. Needs no installed dependencies. Source lines are removed from the stored SARIF |
+| Format | Prettier | `ruff format` | `dart format` | `dotnet format whitespace` | Off by default. Uses your own config |
+| Type check | `tsc --noEmit` (TS only) | mypy or pyright | Not available (lint covers it) | Not available (the editor compiles) | Off by default |
+| Build | your `build` script | `pip wheel .` | `flutter build apk --debug` / `web` | game-ci unity-builder | Off by default. `build_command` overrides |
+| Image scan | osv-scanner on the built image | same | same | same | Off by default. Needs a Dockerfile. The image is never pushed |
+| PR title | Conventional Commits check | same | same | same | Off by default. `pull_request` events only |
 
 ### Policy job pattern (advanced)
 
@@ -1166,8 +1298,9 @@ repo, with both a passing and a deliberately failing PR for every check.
 | — | Skip lint, tests and coverage on docs-only PRs | Released in `v1.4.0` |
 | — | Fixes: narrower docs-only skip list, secrets kept from the AI | Released in `v1.4.1` |
 | — | SAST (Semgrep CE; opt-in) | Released in `v1.5.0` |
-| 3 | Flutter | Not started |
-| 4 | Unity | Not started |
+| 3 | Flutter: lint, tests, coverage, dependency scan, secret scan (no SAST yet) | In progress (not released) |
+| 4 | Unity: unit tests, coverage, secret scan, SAST (no lint or dependency scan) | In progress (not released) |
+| — | Opt-in format, type, build, container image and PR title checks | In progress (not released) |
 | later | IaC scan, SBOM | Not started; rules already in [CHECK-POLICY.md](docs/CHECK-POLICY.md) |
 
 Full release notes: [CHANGELOG.md](CHANGELOG.md).

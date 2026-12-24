@@ -1,0 +1,208 @@
+# .github/actions/type-check/action.yml
+#
+# What: Runs the language's static type checker and fails on type errors,
+#       which tests can miss (a path no test runs, a wrong type passed
+#       between modules). Type errors are listed in $GITHUB_STEP_SUMMARY with
+#       capped PR annotations, and uploaded as the "type-check-results"
+#       artifact for the CI Result job and the AI review. The checkers have
+#       no SARIF output; their output is read by scripts/tool-findings.mjs.
+#       ts:     `tsc --noEmit` with the project's tsconfig.json.
+#       python: mypy or pyright, whichever the project installs (or the one
+#               `python_type_checker` names), with the project's own config.
+#               mypy checks the `files` its config lists, else the project
+#               folder; pyright reads pyrightconfig.json / [tool.pyright].
+# Languages: ts, python. js, flutter and unity hard-fail as not available,
+#        each naming what covers it instead (flutter: the lint check's
+#        `dart analyze` already reports type errors; unity: C# is compiled
+#        only by the Unity Editor, so type errors fail the unit-test and
+#        build checks; js: use language ts with allowJs/checkJs). Any other
+#        `language` value hard-fails with the supported list.
+# Needs: the setup action run first in the same job. ts: `typescript` as a
+#        devDependency and a tsconfig.json. python: mypy or pyright in the
+#        project's dependencies (pyright's PyPI package also needs `node`,
+#        preinstalled on GitHub-hosted runners). No secrets.
+# Exits non-zero on: an unsupported or not-available `language`, an invalid
+#        `python_type_checker`, no type checker installed (or both, with
+#        python_type_checker auto), the checker failing to run (bad config,
+#        no files: a crash, distinct from type errors), or type errors.
+name: Type Check
+description: Runs tsc --noEmit (TypeScript) or mypy / pyright (Python) and fails on type errors.
+
+inputs:
+  language:
+    description: "Language to check: ts or python."
+    required: true
+  working_dir:
+    description: "Directory containing the project, relative to repo root."
+    required: false
+    default: '.'
+  python_type_checker:
+    description: "python only: auto (whichever of mypy or pyright is installed), mypy or pyright."
+    required: false
+    default: 'auto'
+
+runs:
+  using: composite
+  steps:
+    - name: Validate inputs
+      shell: bash
+      env:
+        LANGUAGE: ${{ inputs.language }}
+        CHECKER: ${{ inputs.python_type_checker }}
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
+        source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
+        case "${LANGUAGE}" in
+          ts|python) ;; # implemented by this action
+          js) die "type check is not available for js: it checks TypeScript types. To type-check JavaScript (JSDoc types), use language: ts with a tsconfig.json that sets allowJs and checkJs, or set enable_type_check: false." ;;
+          flutter) die "type check is not available for flutter: the lint check's 'dart analyze' already reports type errors and fails on them. Set enable_type_check: false and keep enable_lint on." ;;
+          unity) die "type check is not available for unity: C# is compiled only by the Unity Editor, so type errors already fail the unit-test check (and the build check). Set enable_type_check: false." ;;
+          *) die "unsupported language '${LANGUAGE}'. Supported values: js ts python flutter unity" ;;
+        esac
+        case "${CHECKER}" in
+          auto|mypy|pyright) ;;
+          *) die "invalid python_type_checker '${CHECKER}'. Expected auto, mypy or pyright." ;;
+        esac
+
+    - name: Run type checker
+      id: run
+      # No -e: the checker's exit code is captured and classified below.
+      shell: bash --noprofile --norc -o pipefail {0}
+      working-directory: ${{ inputs.working_dir }}
+      env:
+        LANGUAGE: ${{ inputs.language }}
+        CHECKER: ${{ inputs.python_type_checker }}
+        # Joined to the checker's paths so annotations are repo-relative.
+        WORKING_DIR_INPUT: ${{ inputs.working_dir }}
+      run: |
+        set -uo pipefail # no -e: the checker's exit code is captured below
+        # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
+        source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
+        set +e # lib.sh turns -e back on; this step captures exit codes itself
+        out_dir="${RUNNER_TEMP}/type-check"
+        mkdir -p "${out_dir}"
+        raw="${out_dir}/raw.txt"
+        case "${LANGUAGE}" in
+          ts)
+            # tsc from the project's own typescript devDependency
+            require_file package.json
+            require_file tsconfig.json
+            if ! npx --no-install tsc --version >/dev/null 2>&1; then
+              die "TypeScript (tsc) is not installed in '$(pwd)'. Add it as a devDependency (npm install --save-dev typescript) and commit the lockfile, or set enable_type_check: false."
+            fi
+            echo "$(npx --no-install tsc --version), project tsconfig.json"
+            # --pretty false: one plain "file(line,col): error TSxxxx" per line.
+            npx --no-install tsc --noEmit --pretty false -p tsconfig.json > "${raw}" 2>&1
+            code=$?; tool=tsc
+            ;;
+          python)
+            require_cmd python "actions/setup-python, run by the setup action, should have installed it"
+            has_mypy=false; has_pyright=false
+            python -c "import mypy" >/dev/null 2>&1 && has_mypy=true
+            command -v pyright >/dev/null 2>&1 && has_pyright=true
+            tool="${CHECKER}"
+            if [ "${tool}" = "auto" ]; then
+              if [ "${has_mypy}" = true ] && [ "${has_pyright}" = true ]; then
+                die "both mypy and pyright are installed in '$(pwd)'s Python environment — ambiguous. Set python_type_checker to mypy or pyright."
+              elif [ "${has_mypy}" = true ]; then tool=mypy
+              elif [ "${has_pyright}" = true ]; then tool=pyright
+              else
+                die "no Python type checker is installed in '$(pwd)'s Python environment. Add mypy or pyright to requirements.txt (or the pyproject.toml extras the setup action installs), or set enable_type_check: false."
+              fi
+            fi
+            if [ "${tool}" = "mypy" ]; then
+              # mypy, with the project's own config
+              [ "${has_mypy}" = true ] || die "python_type_checker is mypy, but mypy is not installed. Add it to the project's dependencies."
+              python -m mypy --version
+              # A config that lists `files` says what to check; without one,
+              # mypy needs a target, so check the project folder.
+              targets=(.)
+              if grep -qsE '^[[:space:]]*files[[:space:]]*=' mypy.ini .mypy.ini setup.cfg pyproject.toml; then
+                targets=()
+              fi
+              python -m mypy --no-color-output --no-error-summary --show-column-numbers "${targets[@]}" > "${raw}" 2>&1
+              code=$?
+            else
+              # pyright, with pyrightconfig.json / [tool.pyright]
+              [ "${has_pyright}" = true ] || die "python_type_checker is pyright, but pyright is not installed. Add it to the project's dependencies."
+              require_cmd node "pyright's PyPI package runs on Node.js; it is preinstalled on GitHub-hosted runners"
+              # --outputjson: the stable machine-readable form, read by the parser.
+              pyright --outputjson > "${raw}" 2> "${out_dir}/stderr.txt"
+              code=$?
+              cat "${out_dir}/stderr.txt"
+            fi
+            ;;
+        esac
+        # pyright's JSON is long and is summarized below; the rest is printed as is.
+        if [ "${tool}" != "pyright" ]; then cat "${raw}"; fi
+        echo "tool=${tool}" >> "$GITHUB_OUTPUT"
+        if ! node "${GITHUB_ACTION_PATH}/../../../scripts/tool-findings.mjs" parse "${tool}" "${raw}" "${out_dir}/findings.json" "${WORKING_DIR_INPUT}" "$(pwd)"; then
+          [ "${tool}" = "pyright" ] && cat "${raw}"
+          echo "outcome=crash" >> "$GITHUB_OUTPUT"
+          die "could not read ${tool}'s output (see the error above)."
+        fi
+        total="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).errors)' "${out_dir}/findings.json")"
+        echo "total=${total}" >> "$GITHUB_OUTPUT"
+        # tsc: 1 or 2 = type errors. mypy and pyright: 1 = type errors;
+        # mypy 2, pyright 2/3 = the checker itself failed.
+        if [ "${code}" -eq 0 ]; then
+          echo "outcome=pass" >> "$GITHUB_OUTPUT"
+        elif [ "${total}" -gt 0 ] && { [ "${code}" -eq 1 ] || { [ "${tool}" = "tsc" ] && [ "${code}" -eq 2 ]; }; }; then
+          echo "outcome=findings" >> "$GITHUB_OUTPUT"
+        else
+          echo "outcome=crash" >> "$GITHUB_OUTPUT"
+          die "${tool} exited with code ${code} without reporting type errors in your code — the checker itself failed (a config error, no files to check, or a crash). See its output above."
+        fi
+
+    - name: Summarize result
+      if: steps.run.outputs.outcome == 'pass' || steps.run.outputs.outcome == 'findings'
+      shell: bash
+      env:
+        OUTCOME: ${{ steps.run.outputs.outcome }}
+        TOOL: ${{ steps.run.outputs.tool }}
+        TOTAL: ${{ steps.run.outputs.total }}
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
+        source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
+        out_dir="${RUNNER_TEMP}/type-check"
+        tf="${GITHUB_ACTION_PATH}/../../../scripts/tool-findings.mjs"
+        if [ "${OUTCOME}" = "pass" ]; then
+          text="${TOOL}: no type errors"
+          passed=true
+          summary "### Type check: pass"
+          summary "${text}."
+        else
+          text="${TOTAL} type error(s) (${TOOL})"
+          passed=false
+          summary "### Type check: findings"
+          summary "${text}."
+          summary "$(node "${tf}" table "${out_dir}/findings.json" 30)"
+          node "${tf}" annotations "${out_dir}/findings.json" 15 "Type check (${TOOL})"
+        fi
+        node "${tf}" summary "${out_dir}/check-summary.json" type-check "${passed}" "${text}" "${out_dir}/findings.json"
+
+    - name: Upload type-check result artifact
+      if: steps.run.outputs.outcome == 'pass' || steps.run.outputs.outcome == 'findings'
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: type-check-results
+        path: ${{ runner.temp }}/type-check/check-summary.json
+        if-no-files-found: warn
+        retention-days: 7
+
+    - name: Enforce type-check result
+      if: steps.run.outputs.outcome != 'pass'
+      shell: bash
+      env:
+        OUTCOME: ${{ steps.run.outputs.outcome }}
+        TOTAL: ${{ steps.run.outputs.total }}
+      run: |
+        set -euo pipefail
+        if [ "${OUTCOME}" = "findings" ]; then
+          echo "::error title=Type check::${TOTAL} type error(s). They are listed in the job summary and marked on the PR's changed files."
+        else
+          echo "Failing this check: the type checker did not run cleanly (outcome '${OUTCOME:-unknown}'). See the 'Run type checker' step above."
+        fi
+        exit 1

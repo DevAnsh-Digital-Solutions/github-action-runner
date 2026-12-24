@@ -1,0 +1,196 @@
+# .github/actions/format/action.yml
+#
+# What: Checks that the code is formatted the way the project's formatter
+#       would write it, without changing any file. Lists every file that
+#       would change in $GITHUB_STEP_SUMMARY, with capped PR annotations and
+#       the command that fixes them, and uploads a "format-results" artifact
+#       for the CI Result job and the AI review. The formatters have no SARIF
+#       output; their text output is read by scripts/tool-findings.mjs.
+#       js/ts:   Prettier (`prettier --check .`), with the project's own
+#                Prettier config and .prettierignore.
+#       python:  `ruff format --check .`, with the project's ruff settings.
+#       flutter: `dart format --output=none --set-exit-if-changed .`.
+#       unity:   `dotnet format whitespace . --folder --verify-no-changes`
+#                (whitespace and final newlines, from .editorconfig; it needs
+#                no project files, unlike dotnet format's other checks).
+# Languages: js, ts, python, flutter, unity. Any other `language` value
+#        hard-fails with the supported list.
+# Needs: the setup action run first in the same job (it installs the
+#        dependencies). js/ts: prettier declared as a devDependency. python:
+#        ruff in the project's dependencies (the same as the lint check).
+#        flutter: the Flutter SDK (setup). unity: nothing; the .NET SDK is
+#        installed here with actions/setup-dotnet. No secrets.
+# Exits non-zero on: an unsupported `language`, the formatter not being
+#        installed, the formatter failing to run or to parse a file (a
+#        syntax error: the lint and unit-test checks give the details), or
+#        files that are not formatted.
+name: Format Check
+description: Checks code formatting with Prettier, ruff format, dart format or dotnet format, changing no files.
+
+inputs:
+  language:
+    description: "Language to check: js, ts, python, flutter or unity."
+    required: true
+  working_dir:
+    description: "Directory containing the project, relative to repo root."
+    required: false
+    default: '.'
+
+runs:
+  using: composite
+  steps:
+    - name: Validate inputs
+      shell: bash
+      env:
+        LANGUAGE: ${{ inputs.language }}
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
+        source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
+        case "${LANGUAGE}" in
+          js|ts|python|flutter|unity) ;; # implemented by this action
+          *) die "unsupported language '${LANGUAGE}'. Supported values: js ts python flutter unity" ;;
+        esac
+
+    - name: Set up .NET (unity)
+      # dotnet format ships with the .NET SDK. GitHub-hosted Ubuntu images
+      # include one, but pinning it here keeps the formatter's version (and
+      # so its output) the same on every runner.
+      if: inputs.language == 'unity'
+      uses: actions/setup-dotnet@26b0ec14cb23fa6904739307f278c14f94c95bf1 # v5.4.0
+      with:
+        dotnet-version: '8.0.x'
+
+    - name: Run formatter
+      id: run
+      # No -e: the formatter's exit code is captured and classified below.
+      shell: bash --noprofile --norc -o pipefail {0}
+      working-directory: ${{ inputs.working_dir }}
+      env:
+        LANGUAGE: ${{ inputs.language }}
+        # Joined to the formatter's paths so annotations are repo-relative.
+        WORKING_DIR_INPUT: ${{ inputs.working_dir }}
+      run: |
+        set -uo pipefail # no -e: the formatter's exit code is captured below
+        # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
+        source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
+        set +e # lib.sh turns -e back on; this step captures exit codes itself
+        out_dir="${RUNNER_TEMP}/format"
+        mkdir -p "${out_dir}"
+        raw="${out_dir}/raw.txt"
+        # findings_code: the exit code that means "some files are not formatted".
+        case "${LANGUAGE}" in
+          js|ts)
+            # Prettier, from the project's own devDependencies
+            require_file package.json
+            if ! npx --no-install prettier --version >/dev/null 2>&1; then
+              die "Prettier is not installed in '$(pwd)'. Add it as a devDependency (npm install --save-dev prettier) and commit the lockfile, or set enable_format_check: false."
+            fi
+            echo "Prettier $(npx --no-install prettier --version)"
+            npx --no-install prettier --check . > "${raw}" 2>&1
+            code=$?; tool=prettier; findings_code=1
+            fix="npx prettier --write ."
+            ;;
+          python)
+            # ruff format, the version the project pins
+            require_cmd python "actions/setup-python, run by the setup action, should have installed it"
+            if ! python -m ruff --version >/dev/null 2>&1; then
+              die "ruff is not installed in '$(pwd)'s Python environment. Add ruff to requirements.txt (or the pyproject.toml extras the setup action installs), or set enable_format_check: false."
+            fi
+            python -m ruff --version
+            python -m ruff format --check . > "${raw}" 2>&1
+            code=$?; tool=ruff-format; findings_code=1
+            fix="ruff format ."
+            ;;
+          flutter)
+            # dart format, from the Flutter SDK
+            require_cmd dart "subosito/flutter-action, run by the setup action, should have installed it"
+            dart format --output=none --set-exit-if-changed . > "${raw}" 2>&1
+            code=$?; tool=dart-format; findings_code=1
+            fix="dart format ."
+            ;;
+          unity)
+            # dotnet format whitespace: no .csproj needed with --folder
+            require_cmd dotnet "actions/setup-dotnet above should have installed it"
+            dotnet format whitespace . --folder --verify-no-changes > "${raw}" 2>&1
+            code=$?; tool=dotnet-format; findings_code=2
+            fix="dotnet format whitespace . --folder"
+            ;;
+        esac
+        cat "${raw}"
+        if ! node "${GITHUB_ACTION_PATH}/../../../scripts/tool-findings.mjs" parse "${tool}" "${raw}" "${out_dir}/findings.json" "${WORKING_DIR_INPUT}" "$(pwd)"; then
+          echo "outcome=crash" >> "$GITHUB_OUTPUT"
+          die "could not read the formatter's output (see the error above)."
+        fi
+        total="$(node -e 'console.log(JSON.parse(require("fs").readFileSync(process.argv[1],"utf8")).total)' "${out_dir}/findings.json")"
+        {
+          echo "tool=${tool}"
+          echo "fix=${fix}"
+          echo "total=${total}"
+        } >> "$GITHUB_OUTPUT"
+        if [ "${code}" -eq 0 ]; then
+          echo "outcome=pass" >> "$GITHUB_OUTPUT"
+        elif [ "${code}" -eq "${findings_code}" ] && [ "${total}" -gt 0 ]; then
+          echo "outcome=findings" >> "$GITHUB_OUTPUT"
+        else
+          # Any other exit, or "not formatted" with no file named: the
+          # formatter itself failed (often a file it cannot parse).
+          echo "outcome=crash" >> "$GITHUB_OUTPUT"
+          die "the formatter (${tool}) exited with code ${code} without a list of unformatted files. It usually means a file could not be parsed (a syntax error: the lint and unit-test checks show it) or the formatter's configuration is invalid. See its output above."
+        fi
+
+    - name: Summarize result
+      if: steps.run.outputs.outcome == 'pass' || steps.run.outputs.outcome == 'findings'
+      shell: bash
+      env:
+        OUTCOME: ${{ steps.run.outputs.outcome }}
+        TOOL: ${{ steps.run.outputs.tool }}
+        FIX: ${{ steps.run.outputs.fix }}
+        TOTAL: ${{ steps.run.outputs.total }}
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
+        source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
+        out_dir="${RUNNER_TEMP}/format"
+        tf="${GITHUB_ACTION_PATH}/../../../scripts/tool-findings.mjs"
+        if [ "${OUTCOME}" = "pass" ]; then
+          text="${TOOL}: every file is formatted"
+          passed=true
+          summary "### Format check: pass"
+          summary "${text}."
+        else
+          # dotnet format reports each spot; the others one line per file.
+          noun="file(s) need formatting"
+          [ "${TOOL}" = "dotnet-format" ] && noun="formatting problem(s)"
+          text="${TOTAL} ${noun} (${TOOL}). Fix: run '${FIX}' and commit"
+          passed=false
+          summary "### Format check: findings"
+          summary "${TOTAL} ${noun}. To fix, run \`${FIX}\` in the project folder and commit the result."
+          summary "$(node "${tf}" table "${out_dir}/findings.json" 30)"
+          node "${tf}" annotations "${out_dir}/findings.json" 15 "Format check"
+        fi
+        node "${tf}" summary "${out_dir}/check-summary.json" format "${passed}" "${text}" "${out_dir}/findings.json"
+
+    - name: Upload format result artifact
+      if: steps.run.outputs.outcome == 'pass' || steps.run.outputs.outcome == 'findings'
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: format-results
+        path: ${{ runner.temp }}/format/check-summary.json
+        if-no-files-found: warn
+        retention-days: 7
+
+    - name: Enforce format result
+      if: steps.run.outputs.outcome != 'pass'
+      shell: bash
+      env:
+        OUTCOME: ${{ steps.run.outputs.outcome }}
+        FIX: ${{ steps.run.outputs.fix }}
+      run: |
+        set -euo pipefail
+        if [ "${OUTCOME}" = "findings" ]; then
+          echo "::error title=Format check::Some files are not formatted. Run '${FIX}' in the project folder and commit the result. The files are listed in the job summary."
+        else
+          echo "Failing this check: the formatter did not run cleanly (outcome '${OUTCOME:-unknown}'). See the 'Run formatter' step above."
+        fi
+        exit 1

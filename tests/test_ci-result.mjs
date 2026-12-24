@@ -177,10 +177,97 @@ test('CLI render: uses parsed output for detail when present', () => {
   assert.match(md, /\| Unit tests \| ❌ \| 2 passed, 1 failed/);
 });
 
+test('CLI render: reads a flutter test report (converted to JUnit XML)', () => {
+  const r = runCli((dir) => {
+    const testsDir = join(dir, 'tests');
+    mkdirSync(testsDir);
+    writeFileSync(join(testsDir, 'flutter-results.xml'), '<?xml version="1.0" encoding="utf-8"?>\n<testsuites name="flutter test">\n<testsuite name="test/a_test.dart" tests="2" failures="1" errors="0" skipped="0">\n<testcase classname="test/a_test.dart" name="ok" time="0.010" />\n<testcase classname="test/a_test.dart" name="bad" time="0.010"><failure message="Expected: &lt;3&gt;">Expected: &lt;3&gt;</failure></testcase>\n</testsuite>\n</testsuites>\n');
+    return { UNIT_TEST_RESULT: 'failure', COVERAGE_RESULT: 'skipped', UNIT_TEST_DIR: testsDir };
+  });
+  const md = readFileSync(join(r.dir, 'out', 'ci-result.md'), 'utf8');
+  assert.match(md, /\| Unit tests \| ❌ \| 1 passed, 1 failed/);
+});
+
+test('CLI render: reads a Unity test report (NUnit converted to JUnit XML)', () => {
+  const r = runCli((dir) => {
+    const testsDir = join(dir, 'tests');
+    mkdirSync(testsDir);
+    writeFileSync(join(testsDir, 'unity-results.xml'), '<?xml version="1.0" encoding="utf-8"?>\n<testsuites name="unity test">\n<testsuite name="editmode: Tests.CalcTests" tests="3" failures="0" errors="1" skipped="0">\n<testcase classname="editmode: Tests.CalcTests" name="Add" time="0.010" />\n<testcase classname="editmode: Tests.CalcTests" name="Sub" time="0.010" />\n<testcase classname="editmode: Tests.CalcTests" name="Div" time="0.010"><error message="System.DivideByZeroException">boom</error></testcase>\n</testsuite>\n</testsuites>\n');
+    return { UNIT_TEST_RESULT: 'failure', COVERAGE_RESULT: 'skipped', UNIT_TEST_DIR: testsDir };
+  });
+  const md = readFileSync(join(r.dir, 'out', 'ci-result.md'), 'utf8');
+  assert.match(md, /\| Unit tests \| ❌ \| 2 passed, 1 failed/);
+});
+
 test('CLI render: a bad enable flag is a hard error', () => {
   const r = runCli(() => ({ LINT_ENABLED: 'yes' }));
   assert.equal(r.status, 1);
   assert.match(r.stderr, /LINT_ENABLED must be 'true' or 'false'/);
+});
+
+// --- opt-in checks: format, type check, build, image scan, PR title ---
+
+const summaryFile = (dir, sub, obj) => {
+  mkdirSync(join(dir, sub));
+  writeFileSync(join(dir, sub, 'check-summary.json'), JSON.stringify(obj));
+  return join(dir, sub);
+};
+
+test('CLI render: opt-in checks that are off (or unset) get no row', () => {
+  const r = runCli(() => ({}));
+  const md = readFileSync(join(r.dir, 'out', 'ci-result.md'), 'utf8');
+  for (const title of ['Format', 'Type check', 'Build', 'Image scan', 'PR title']) assert.doesNotMatch(md, new RegExp(`\\| ${title} \\|`));
+  assert.match(md, /\| SAST \| ➖ \| turned off \|/); // SAST keeps its row, as before
+});
+
+test('CLI render: opt-in checks read check-summary.json and block like any check', () => {
+  const r = runCli((dir) => ({
+    FORMAT_CHECK_ENABLED: 'true', FORMAT_CHECK_RESULT: 'failure',
+    FORMAT_CHECK_DIR: summaryFile(dir, 'fmt', { check: 'format', passed: false, text: "2 file(s) need formatting (prettier). Fix: run 'npx prettier --write .' and commit", total: 2, findings: [{ file: 'src/a.ts' }] }),
+    TYPE_CHECK_ENABLED: 'true', TYPE_CHECK_RESULT: 'success',
+    TYPE_CHECK_DIR: summaryFile(dir, 'types', { check: 'type-check', passed: true, text: 'mypy: no type errors', total: 0, findings: [] }),
+    BUILD_CHECK_ENABLED: 'true', BUILD_CHECK_RESULT: 'failure',
+    BUILD_CHECK_DIR: summaryFile(dir, 'build', { check: 'build', passed: false, text: "npm run build failed: 'npm run build' exited with code 2", total: 0, findings: [], detail: 'error TS2304' }),
+    PR_TITLE_ENABLED: 'true', PR_TITLE_RESULT: 'success',
+    PR_TITLE_DIR: summaryFile(dir, 'title', { check: 'pr-title', passed: true, text: 'valid Conventional Commits title (type: feat)' }),
+  }));
+  assert.equal(r.status, 0, r.stderr);
+  assert.match(r.output, /passed=false/);
+  const md = readFileSync(join(r.dir, 'out', 'ci-result.md'), 'utf8');
+  assert.match(md, /2 of 9 blocking/);
+  assert.match(md, /\| Format \| ❌ \| 2 file\(s\) need formatting \(prettier\)/);
+  assert.match(md, /\| Type check \| ✅ \| mypy: no type errors \|/);
+  assert.match(md, /\| Build \| ❌ \| npm run build failed/);
+  assert.match(md, /\| PR title \| ✅ \| valid Conventional Commits title/);
+  // Table order: format and types after lint, build after coverage, title last.
+  assert.ok(md.indexOf('| Format |') < md.indexOf('| Unit tests |'));
+  assert.ok(md.indexOf('| Build |') > md.indexOf('| Coverage |'));
+  assert.ok(md.indexOf('| PR title |') > md.indexOf('| SAST |'));
+});
+
+test('CLI render: the image scan reads osv-scanner JSON like the dependency scan', () => {
+  const r = runCli((dir) => {
+    mkdirSync(join(dir, 'img'));
+    writeFileSync(join(dir, 'img', 'osv-results.json'), JSON.stringify({ results: [{ source: { path: '/image.tar', type: 'docker' }, packages: [{ package: { name: 'busybox', version: '1.36.1-r2', ecosystem: 'Alpine:v3.19' }, vulnerabilities: [{ id: 'CVE-2023-42363', aliases: [], database_specific: { severity: 'HIGH' } }], groups: [{ ids: ['CVE-2023-42363'], max_severity: '7.5' }] }] }] }));
+    return { IMAGE_SCAN_ENABLED: 'true', IMAGE_SCAN_RESULT: 'failure', IMAGE_SCAN_DIR: join(dir, 'img') };
+  });
+  const md = readFileSync(join(r.dir, 'out', 'ci-result.md'), 'utf8');
+  assert.match(md, /\| Image scan \| ❌ \| 1 vulnerable finding\(s\) in the image: 1 high \|/);
+});
+
+test('CLI render: a set opt-in flag must still be true or false', () => {
+  const r = runCli(() => ({ BUILD_CHECK_ENABLED: 'yes' }));
+  assert.equal(r.status, 1);
+  assert.match(r.stderr, /BUILD_CHECK_ENABLED must be 'true' or 'false'/);
+});
+
+test('gate: format, type check and build are skippable on a docs-only PR; image scan and PR title are not', () => {
+  const checks = allOn('success', {
+    format: { enabled: true, result: 'skipped' }, types: { enabled: true, result: 'skipped' }, build: { enabled: true, result: 'skipped' },
+    image: { enabled: true, result: 'skipped' }, title: { enabled: true, result: 'skipped' },
+  });
+  const g = gate({ validate: 'success', checks, unneeded: true });
+  assert.deepEqual(g.problems.map((p) => p.check), ['image', 'title']);
 });
 
 // --- skip unchanged (enable_skip_unchanged) ---

@@ -13,10 +13,12 @@
 #       scanning and to a build artifact, with the matched source lines taken
 #       out of the artifact copy. A short rule/file/line summary is uploaded as
 #       the "sast-results" artifact for the CI Result job and the AI review.
-# Languages: js, ts, python. flutter/unity hard-fail as not yet implemented;
-#        any other `language` value hard-fails with the supported list.
+# Languages: js, ts, python, unity (its C# scripts). flutter hard-fails as
+#        not yet implemented; any other `language` value hard-fails with the
+#        supported list.
 #        Default rulesets (override with `rulesets`): js p/javascript and
-#        p/nodejs; ts p/typescript and p/nodejs; python p/python.
+#        p/nodejs; ts p/typescript and p/nodejs; python p/python; unity
+#        p/csharp.
 # Needs: network access to pypi.org (the install) and semgrep.dev (the rules
 #        are downloaded on every run). A checkout of the project. No secrets
 #        beyond the default GITHUB_TOKEN (used only for the SARIF upload). No
@@ -35,12 +37,12 @@
 #        must not pass), or findings at/above `fail_on`. The first four are
 #        infrastructure or configuration failures and say so, distinct from real
 #        findings.
-name: SAST (JS/TS/Python)
+name: SAST (JS/TS/Python/Unity)
 description: Runs Semgrep Community Edition on the source and gates on the top severity.
 
 inputs:
   language:
-    description: "Language to analyze. js, ts and python are implemented in this version."
+    description: "Language to analyze. js, ts, python and unity are implemented in this version."
     required: true
   working_dir:
     description: "Directory to analyze, relative to repo root."
@@ -84,7 +86,10 @@ runs:
           python)
             default_rulesets="p/python" # Semgrep CE registry ruleset
             ;;
-          flutter|unity)
+          unity)
+            default_rulesets="p/csharp" # Semgrep CE registry ruleset, for the project's C# scripts
+            ;;
+          flutter)
             die "language '${LANGUAGE}' is not yet implemented in this version"
             ;;
           *)

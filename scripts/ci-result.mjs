@@ -20,7 +20,7 @@ import { appendFileSync, existsSync, mkdirSync, readFileSync, writeFileSync } fr
 import { join } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import {
-  CHECK_KEYS, CHECK_TITLES, ENV_PREFIX, cell, checkStatuses, gate, isUnneeded, loadChecks, row, upsertComment,
+  CHECK_KEYS, CHECK_TITLES, ENV_PREFIX, OPT_IN_KEYS, cell, checkStatuses, gate, isUnneeded, loadChecks, row, upsertComment,
 } from './check-results.mjs';
 
 // row() lives in check-results.mjs (the AI review words its table the same
@@ -53,6 +53,7 @@ export function renderResult({ validate, checks, data, meta = {}, unneeded = fal
   if (validateProblem) lines.push(`> ${cell(validateProblem.text)}`, '');
   lines.push('| Check | Result | Details |', '|---|---|---|');
   for (const key of CHECK_KEYS) {
+    if (OPT_IN_KEYS.includes(key) && !checks[key]?.enabled) continue; // an unused opt-in check gets no row
     const problem = decision.problems.find((p) => p.check === key);
     const r = row({
       enabled: Boolean(checks[key]?.enabled), status: statuses[key], problem,
@@ -94,7 +95,10 @@ function runRender() {
   const dirs = {};
   for (const key of CHECK_KEYS) {
     const p = ENV_PREFIX[key];
-    checks[key] = { enabled: boolEnv(`${p}_ENABLED`), result: process.env[`${p}_RESULT`] ?? '' };
+    // A check added after SAST is off when its flag is not set at all; a set
+    // flag must still be exactly true or false.
+    const unsetIsOff = OPT_IN_KEYS.includes(key) && (process.env[`${p}_ENABLED`] ?? '') === '';
+    checks[key] = { enabled: unsetIsOff ? false : boolEnv(`${p}_ENABLED`), result: process.env[`${p}_RESULT`] ?? '' };
     results[key] = checks[key].result;
     dirs[key] = process.env[`${p}_DIR`];
   }

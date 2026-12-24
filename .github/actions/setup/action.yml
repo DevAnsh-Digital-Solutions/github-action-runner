@@ -25,8 +25,19 @@
 #                     extras + OS + exact Python version + ISO week (so
 #                     unpinned ranges are refreshed weekly). Plus pip's
 #                     download cache via actions/setup-python.
-# Languages: js, ts, python. flutter/unity hard-fail as not yet implemented;
-#        any other `language` value hard-fails with the supported list.
+#               flutter: the Flutter SDK and the pub cache, both via
+#                     subosito/flutter-action.
+#       flutter: installs the Flutter SDK (subosito/flutter-action, at
+#               flutter_version on flutter_channel) and runs
+#               `flutter pub get --enforce-lockfile`, so CI resolves exactly
+#               the versions pubspec.lock pins.
+#       unity:  installs nothing. The Unity Editor only runs inside the
+#               unit-test action (game-ci/unity-test-runner's Docker image,
+#               which also resolves Packages/manifest.json itself), so this
+#               only checks the folder is a Unity project and names the
+#               editor version the tests will use.
+# Languages: js, ts, python, flutter, unity. Any other `language` value
+#        hard-fails with the supported list.
 # Needs: js/ts: a lockfile (package-lock.json, pnpm-lock.yaml, or yarn.lock)
 #        in `working_dir`.
 #        python: requirements.txt or pyproject.toml in `working_dir`. The
@@ -34,21 +45,27 @@
 #        must be declared in that file — this action never installs them
 #        behind the project's back, so the versions CI uses are the versions
 #        the project pins.
+#        flutter: pubspec.yaml and a committed pubspec.lock in `working_dir`.
+#        unity: Assets/, Packages/manifest.json and
+#        ProjectSettings/ProjectVersion.txt in `working_dir`.
 #        No secrets required.
 # Exits non-zero on: an unsupported/not-yet-implemented `language`, a missing
-#        lockfile / Python dependency file, an invalid `pip_extras` or
-#        `cache`, or the install command itself failing (bad dependency,
+#        lockfile / Python dependency file / pubspec.yaml / pubspec.lock /
+#        Unity project file, an unreadable Unity editor version, an
+#        invalid `pip_extras`, `cache`, `flutter_version` or
+#        `flutter_channel`, pubspec.lock out of date with pubspec.yaml, or
+#        the install command itself failing (bad dependency,
 #        registry/network failure, etc). A cache service outage is NOT a
 #        failure: actions/cache only warns, and the install runs as normal.
-name: Setup (JS/TS/Python)
-description: Installs the toolchain and project dependencies for a JS/TS or Python project, reusing cached installs when nothing changed.
+name: Setup (JS/TS/Python/Flutter/Unity)
+description: Installs the toolchain and project dependencies for a JS/TS, Python or Flutter project (checks a Unity project), reusing cached installs when nothing changed.
 
 inputs:
   language:
-    description: "Language to set up. js, ts and python are implemented in this version."
+    description: "Language to set up: js, ts, python, flutter or unity."
     required: true
   working_dir:
-    description: "Directory containing package.json / requirements.txt / pyproject.toml, relative to repo root."
+    description: "Directory containing package.json / requirements.txt / pyproject.toml / pubspec.yaml / the Unity project, relative to repo root."
     required: false
     default: '.'
   node_version:
@@ -59,6 +76,14 @@ inputs:
     description: "Python version to install for python, passed straight to actions/setup-python."
     required: false
     default: '3.12'
+  flutter_version:
+    description: "Flutter version to install for flutter (e.g. '3.27.1', or '3.x' for the latest 3 release on flutter_channel), passed to subosito/flutter-action. Empty installs the latest release on flutter_channel; pinning an exact version keeps CI reproducible."
+    required: false
+    default: ''
+  flutter_channel:
+    description: "Flutter release channel for flutter: stable, beta, main or master."
+    required: false
+    default: 'stable'
   pip_extras:
     description: "Comma-separated pyproject.toml extras to install (pip install -e '.[extras]') when there is no requirements.txt. Empty installs the project without extras."
     required: false
@@ -77,16 +102,15 @@ runs:
         LANGUAGE: ${{ inputs.language }}
         PIP_EXTRAS: ${{ inputs.pip_extras }}
         CACHE: ${{ inputs.cache }}
+        FLUTTER_VERSION: ${{ inputs.flutter_version }}
+        FLUTTER_CHANNEL: ${{ inputs.flutter_channel }}
       run: |
         set -euo pipefail
         # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
         source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
         case "${LANGUAGE}" in
-          js|ts|python)
+          js|ts|python|flutter|unity)
             ;; # implemented by this action
-          flutter|unity)
-            die "language '${LANGUAGE}' is not yet implemented in this version"
-            ;;
           *)
             die "unsupported language '${LANGUAGE}'. Supported values: js ts python flutter unity"
             ;;
@@ -99,6 +123,16 @@ runs:
         case "${CACHE}" in
           true|false) ;;
           *) die "invalid cache '${CACHE}'. Expected 'true' or 'false'." ;;
+        esac
+        # subosito/flutter-action splices these two into a shell command
+        # line of its own, so only accept what a real version or channel
+        # name can contain.
+        case "${FLUTTER_VERSION}" in
+          *[!A-Za-z0-9.+_-]*) die "invalid flutter_version '${FLUTTER_VERSION}'. Expected a Flutter version such as '3.27.1' or '3.x', or empty for the latest release on flutter_channel." ;;
+        esac
+        case "${FLUTTER_CHANNEL}" in
+          stable|beta|main|master) ;;
+          *) die "invalid flutter_channel '${FLUTTER_CHANNEL}'. Expected one of: stable, beta, main, master." ;;
         esac
 
     # --- JS/TS ---------------------------------------------------------
@@ -416,3 +450,93 @@ runs:
         # virtualenv, so put its bin/ first on PATH and mark it active.
         echo "${VENV_DIR}/bin" >> "$GITHUB_PATH"
         echo "VIRTUAL_ENV=${VENV_DIR}" >> "$GITHUB_ENV"
+
+    # --- Flutter -------------------------------------------------------
+
+    - name: Check Flutter project files
+      if: inputs.language == 'flutter'
+      shell: bash
+      working-directory: ${{ inputs.working_dir }}
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
+        source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
+        require_file pubspec.yaml
+        # The lockfile is required, like package-lock.json for js/ts: without
+        # it every run could resolve different versions, and the dependency
+        # scan has nothing exact to scan.
+        if [ ! -f pubspec.lock ]; then
+          die "no pubspec.lock in '$(pwd)'. Run 'flutter pub get' locally and commit pubspec.lock, so CI installs exactly the versions you tested with."
+        fi
+
+    - name: Set up Flutter
+      if: inputs.language == 'flutter'
+      id: setup_flutter
+      uses: subosito/flutter-action@65e5822761c45b7f5db6a348c78e39e77e3ff2dc # v2.24.0
+      with:
+        channel: ${{ inputs.flutter_channel }}
+        flutter-version: ${{ inputs.flutter_version }}
+        # The SDK cache is keyed by flutter-action on the SDK version. Its
+        # default pub cache key is too, so a changed pubspec.lock would keep
+        # restoring (and never replace) a stale cache: the lockfile's hash
+        # joins the key. Both are off when caching is off.
+        cache: ${{ inputs.cache == 'true' }}
+        pub-cache: ${{ inputs.cache == 'true' }}
+        pub-cache-key: flutter-pub-:os:-:channel:-:version:-:arch:-${{ hashFiles(format('{0}/pubspec.lock', inputs.working_dir)) }}
+
+    - name: Install Flutter dependencies
+      if: inputs.language == 'flutter'
+      shell: bash
+      working-directory: ${{ inputs.working_dir }}
+      env:
+        CACHE: ${{ inputs.cache }}
+        PUB_HIT: ${{ steps.setup_flutter.outputs.PUB-CACHE-HIT }}
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
+        source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
+        require_cmd flutter "subosito/flutter-action above should have installed it"
+        flutter --version
+        # --enforce-lockfile: fail rather than silently re-resolve when
+        # pubspec.lock no longer matches pubspec.yaml.
+        if ! flutter pub get --enforce-lockfile; then
+          die "'flutter pub get --enforce-lockfile' failed in '$(pwd)'. If its log above says pubspec.lock is out of date, run 'flutter pub get' locally and commit the updated pubspec.lock; otherwise it is a network or package problem."
+        fi
+        flutter_version="$(flutter --version --machine 2>/dev/null | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>{try{console.log(JSON.parse(s).frameworkVersion)}catch{console.log("unknown")}})')"
+        if [ "${CACHE}" = "true" ] && [ "${PUB_HIT}" = "true" ]; then
+          summary "Dependencies: Flutter ${flutter_version}, packages from pubspec.lock (pub cache restored, nothing re-downloaded)."
+        elif [ "${CACHE}" = "true" ]; then
+          summary "Dependencies: Flutter ${flutter_version}, packages from pubspec.lock (no pub cache match; this job saves one for the next run)."
+        else
+          summary "Dependencies: Flutter ${flutter_version}, packages from pubspec.lock (caching turned off)."
+        fi
+
+    # --- Unity ---------------------------------------------------------
+
+    - name: Check Unity project
+      if: inputs.language == 'unity'
+      shell: bash
+      working-directory: ${{ inputs.working_dir }}
+      run: |
+        set -euo pipefail
+        # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
+        source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
+        # The three things that make a folder a Unity project: without them
+        # game-ci's editor run fails much later, after pulling a multi-GB image.
+        if [ ! -d Assets ]; then
+          die "no Assets/ folder in '$(pwd)'. Set working_dir to the Unity project's folder (the one holding Assets/, Packages/ and ProjectSettings/)."
+        fi
+        require_file Packages/manifest.json
+        require_file ProjectSettings/ProjectVersion.txt
+        # game-ci picks its editor image from this line, so a missing or odd
+        # value is caught here with a clear message.
+        editor_version="$(sed -n 's/^m_EditorVersion:[[:space:]]*\([^[:space:]]*\).*/\1/p' ProjectSettings/ProjectVersion.txt | head -n 1)"
+        case "${editor_version}" in
+          ''|*[!A-Za-z0-9.]*) die "could not read the Unity editor version (m_EditorVersion) from '$(pwd)/ProjectSettings/ProjectVersion.txt'. Open the project in the Unity Editor once and commit the file it writes." ;;
+        esac
+        # Library/ is the editor's local import cache: committing it bloats
+        # the repo and breaks the cache the unit-test action keeps.
+        if git ls-files --error-unmatch Library >/dev/null 2>&1; then
+          echo "::warning::'$(pwd)/Library' is committed to git. It is Unity's local cache and belongs in .gitignore."
+        fi
+        summary "Unity project: editor ${editor_version} (from ProjectSettings/ProjectVersion.txt). The editor itself runs only in the Unit Test job."

@@ -1,0 +1,112 @@
+# Starter CI for a Unity project.
+#
+# Copy this file into your repo as .github/workflows/ci.yml. Lines marked
+# "CHANGE ME" are the only ones most projects need to touch. It follows the
+# org policy (docs/CHECK-POLICY.md in github-action-runner):
+#   - every PR:            unit tests (EditMode + PlayMode), coverage, secret scan
+#                          (a PR changing only docs/images skips tests and coverage)
+#   - PRs into main:       the same, plus SAST (C# code scan) and the advisory AI review
+#   - push to main:        secret scan again (catches a secret pushed without a PR)
+#   - every night:         SAST on main
+# Lint and dependency scan are not available for Unity (no C# analyzer runs
+# outside the Unity Editor, and Unity packages have no vulnerability
+# database), so they are turned off below.
+#
+# Your project needs Assets/, Packages/manifest.json and
+# ProjectSettings/ProjectVersion.txt (the editor version tests run with), and
+# tests in a Unity Test Framework test assembly. For coverage, add the Code
+# Coverage package (com.unity.testtools.codecoverage, 1.2 or later). Keep
+# Library/ out of git (Unity's standard .gitignore does that).
+#
+# Unity license: the tests run in the real Unity Editor, which needs one. Add
+# these repository secrets (Settings > Secrets and variables > Actions):
+#   UNITY_EMAIL and UNITY_PASSWORD   the Unity account, always
+#   UNITY_LICENSE                    Personal license: the .ulf file's contents
+#   UNITY_SERIAL                     Plus/Pro license: the serial (instead of UNITY_LICENSE)
+# See https://game.ci/docs/github/activation for getting the .ulf file. Pull
+# requests from forks get no secrets, so their unit tests fail with a clear
+# "license secrets are missing" message.
+#
+# Branch protection: require just one status check, "PR / CI Result".
+# On a PR the checks show as "CI / PR / Unit Test", "CI / PR / CI Result" ...:
+# workflow name / job name below / check name.
+# It fails whenever any check above fails, so turning checks on or off later
+# needs no change to your branch rules.
+#
+# Public and private repos can both call this workflow.
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+  schedule:
+    - cron: '0 3 * * *'   # every night at 03:00 UTC (runs on the default branch)
+
+# Cancel old runs: a new push to a PR stops that PR's run that is still
+# going. Pushes to main and nightly runs each get their own group (run_id),
+# so they are never cancelled.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: true
+
+permissions:            # all four are required, even for checks you turn off
+  contents: read
+  security-events: write
+  actions: read
+  pull-requests: write
+
+jobs:
+  pr-checks:
+    name: PR
+    if: github.event_name == 'pull_request'
+    uses: DevAnsh-Digital-Solutions/github-action-runner/.github/workflows/central-ci.yml@v1
+    with:
+      language: unity
+      working_dir: .                   # CHANGE ME if the Unity project (Assets/) is in a subfolder
+      coverage_threshold: 60           # CHANGE ME to your team's minimum
+      enable_lint: false               # not available for Unity
+      enable_dependency_scan: false    # not available for Unity
+      enable_sast: ${{ github.base_ref == 'main' || startsWith(github.base_ref, 'release/') }}
+      enable_skip_unchanged: true      # docs-only PRs skip tests and coverage (scans still run)
+      unity_test_mode: all             # CHANGE ME to editmode or playmode if you only have one kind
+      # AI review: comments only, never blocks. Delete these 4 lines (and
+      # ai_token below) if you don't use it. The exclude list keeps Unity's
+      # generated YAML (scenes, prefabs, .meta files) out of what the model reads.
+      enable_llm_review: ${{ github.base_ref == 'main' }}
+      llm_provider: gemini             # CHANGE ME: gemini | openai-compatible | anthropic
+      llm_model: gemini-2.5-flash      # CHANGE ME to an exact model name
+      llm_exclude_paths: '*.meta,*.unity,*.prefab,*.asset,*.mat,*.anim,*.controller,*.overrideController,*.physicMaterial,*.mask,*.lighting,Packages/packages-lock.json,ProjectSettings/**'
+    secrets:
+      unity_email: ${{ secrets.UNITY_EMAIL }}
+      unity_password: ${{ secrets.UNITY_PASSWORD }}
+      unity_license: ${{ secrets.UNITY_LICENSE }}   # Personal license
+      unity_serial: ${{ secrets.UNITY_SERIAL }}     # Plus/Pro license (leave the secret unset otherwise)
+      ai_token: ${{ secrets.AI_TOKEN }}
+
+  after-merge-secret-scan:
+    name: After merge
+    if: github.event_name == 'push'
+    uses: DevAnsh-Digital-Solutions/github-action-runner/.github/workflows/central-ci.yml@v1
+    with:
+      language: unity
+      working_dir: .                   # CHANGE ME (same as above)
+      enable_lint: false
+      enable_unit_test: false
+      enable_coverage: false
+      enable_dependency_scan: false
+      enable_secret_scan: true
+
+  nightly-sast:
+    name: Nightly
+    if: github.event_name == 'schedule'
+    uses: DevAnsh-Digital-Solutions/github-action-runner/.github/workflows/central-ci.yml@v1
+    with:
+      language: unity
+      working_dir: .                   # CHANGE ME (same as above)
+      enable_lint: false
+      enable_unit_test: false
+      enable_coverage: false
+      enable_dependency_scan: false
+      enable_secret_scan: false
+      enable_sast: true

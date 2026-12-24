@@ -9,8 +9,10 @@
 #       the log of the final "Enforce" step, right under the failure message
 #       that says what to run to fix them. The raw osv-scanner JSON is also
 #       uploaded as the "dependency-scan-results" artifact for the LLM review.
-# Languages: js, ts, python. flutter/unity hard-fail as not yet implemented;
-#        any other `language` value hard-fails with the supported list.
+# Languages: js, ts, python, flutter. unity hard-fails as not available:
+#        Unity's package manager (Packages/packages-lock.json) is not an
+#        ecosystem osv-scanner or the OSV advisory database covers. Any other
+#        `language` value hard-fails with the supported list.
 # Needs: js/ts: one of package-lock.json / pnpm-lock.yaml / yarn.lock in
 #        `working_dir`.
 #        python: at least one of requirements.txt / poetry.lock / Pipfile.lock
@@ -18,7 +20,10 @@
 #        requirements.txt literally and does not resolve version ranges, so
 #        pin exact versions (==), transitive dependencies included (e.g. from
 #        `pip freeze`), or prefer a lockfile.
-#        Both: network access to github.com (binary download) and api.osv.dev
+#        flutter: pubspec.lock in `working_dir` (osv-scanner reads it as the
+#        Pub ecosystem; SDK packages such as flutter itself are not in OSV
+#        and are skipped).
+#        All: network access to github.com (binary download) and api.osv.dev
 #        (the scan itself), and `node` (to render the findings; preinstalled
 #        on GitHub-hosted runners). No secrets required beyond the default
 #        GITHUB_TOKEN (used only for the SARIF upload).
@@ -41,12 +46,12 @@
 # the label/score the advisory (or osv-scanner itself) provides, and
 # findings with none are reported as UNKNOWN severity and never counted
 # toward the threshold. See that script's header comment for the full rule.
-name: Dependency Scan (JS/TS/Python)
+name: Dependency Scan (JS/TS/Python/Flutter)
 description: Runs osv-scanner against the dependency file(s) and gates on severity threshold.
 
 inputs:
   language:
-    description: "Language to scan. js, ts and python are implemented in this version."
+    description: "Language to scan. js, ts, python and flutter are implemented in this version."
     required: true
   working_dir:
     description: "Directory containing the lockfile / requirements.txt, relative to repo root."
@@ -70,10 +75,11 @@ runs:
         # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
         source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
         case "${LANGUAGE}" in
-          js|ts|python)
+          js|ts|python|flutter)
             ;; # implemented by this action
-          flutter|unity)
-            die "language '${LANGUAGE}' is not yet implemented in this version"
+          unity)
+            # UPM packages have no advisory database to check against.
+            die "dependency scan is not available for unity: Unity packages (Packages/packages-lock.json) are not covered by osv-scanner or the OSV vulnerability database, so a scan would check nothing. Set enable_dependency_scan: false."
             ;;
           *)
             die "unsupported language '${LANGUAGE}'. Supported values: js ts python flutter unity"
@@ -107,6 +113,13 @@ runs:
           python)
             # every one of requirements.txt / poetry.lock / Pipfile.lock present
             echo "lockfiles=$(detect_python_scan_files .)" >> "$GITHUB_OUTPUT"
+            ;;
+          flutter)
+            # pubspec.lock, the exact versions `flutter pub get` resolved
+            if [ ! -f pubspec.lock ]; then
+              die "no pubspec.lock in '$(pwd)'. Run 'flutter pub get' locally and commit pubspec.lock: the dependency scan checks the exact versions it pins."
+            fi
+            echo "lockfiles=pubspec.lock" >> "$GITHUB_OUTPUT"
             ;;
         esac
 

@@ -422,7 +422,7 @@ test('renderMarkdown: a failed check with no AI points never shows "Nothing to f
   assert.match(md, /\| Dependency scan \| ❌ \|/);
   assert.match(md, /\| Secret scan \| ❌ \|/);
   assert.match(md, /### 4\. Security[\s\S]*❌ Dependency scan and Secret scan failed, but the AI listed no points/);
-  assert.match(md, /### 1\. Lint\n\n✅ Nothing to flag\./); // lint really passed
+  assert.match(md, /### 1\. Lint, format and types\n\n✅ Nothing to flag\./); // lint really passed
   assert.match(md, /Verdict: ❌ Needs changes/);
 });
 
@@ -458,7 +458,7 @@ test('renderMarkdown: a failed SAST scan with no AI points is explained in the s
   const review = validateReview(good({ lint: { assessment: '', items: [] } }), { maxFindings: 10 });
   const md = renderMarkdown({ review, checks, diff: diffFixture(), meta, enabled: { ...ON, sast: true } });
   assert.match(md, /\| SAST \| ❌ \| 2 finding\(s\): 1 error, 1 warning \|/);
-  assert.match(md, /### 4\. Security \(dependencies, secrets and code scan\)[\s\S]*❌ SAST failed, but the AI listed no points/);
+  assert.match(md, /### 4\. Security \(dependencies, image, secrets and code scan\)[\s\S]*❌ SAST failed, but the AI listed no points/);
   assert.match(md, /Verdict: ❌ Needs changes/);
 });
 

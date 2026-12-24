@@ -6,11 +6,26 @@
 # and branch policy stay entirely in the consumer's own ci.yml — this
 # workflow only knows about `language` and the enable_* flags.
 #
-# Phases 1-2 implement checks for js/ts and python (lint, unit-test,
-# coverage, dependency-scan, secret-scan). flutter/unity are accepted by
-# validate-inputs (they're on the project's eventual roadmap) but every
-# check's own composite action hard-fails them with "not yet implemented
-# in this version" rather than silently skipping or passing.
+# Checks are implemented for js/ts and python (lint, unit-test, coverage,
+# dependency-scan, secret-scan, SAST), for flutter (lint, unit-test,
+# coverage, dependency-scan, secret-scan; not SAST yet) and for unity
+# (unit-test, coverage, secret-scan, SAST on its C# scripts). Where a check
+# has no implementation for a language (flutter SAST; unity lint and
+# dependency scan, which have no tool that works on a Unity checkout), the
+# check's own composite action hard-fails with a message saying so and which
+# enable_* flag to turn off, rather than silently skipping or passing.
+#
+# unity's unit tests run in the Unity Editor (game-ci/unity-test-runner, in
+# Docker) and need a Unity license: the unity_* secrets below.
+#
+# Opt-in checks (each default false, so existing callers see no change):
+# enable_format_check (Prettier / ruff format / dart format / dotnet format),
+# enable_type_check (tsc / mypy or pyright), enable_build_check (the project's
+# build, wheel, Flutter app or Unity player), enable_image_scan (builds the
+# Dockerfile and scans the image with osv-scanner) and enable_pr_title_check
+# (Conventional Commits PR titles). Format, type and build checks are skipped
+# with lint on docs-only PRs (enable_skip_unchanged); the image scan and the
+# PR title check always run. Their CI Result row appears only when on.
 #
 # Dependency caching (enable_cache, default on): the setup action reuses
 # installed dependencies saved by earlier jobs/runs when the dependency files
@@ -113,7 +128,7 @@ on:
         required: false
         default: 'ERROR'
       sast_rulesets:
-        description: "Comma or whitespace separated Semgrep rulesets (registry ids such as p/python, or rule files/folders under working_dir). Empty uses the language's defaults (js: p/javascript p/nodejs; ts: p/typescript p/nodejs; python: p/python). Used only when enable_sast is true."
+        description: "Comma or whitespace separated Semgrep rulesets (registry ids such as p/python, or rule files/folders under working_dir). Empty uses the language's defaults (js: p/javascript p/nodejs; ts: p/typescript p/nodejs; python: p/python; unity: p/csharp). Used only when enable_sast is true."
         type: string
         required: false
         default: ''
@@ -127,13 +142,103 @@ on:
         type: number
         required: false
         default: 80
+      enable_format_check:
+        description: "Run the format check: Prettier (js/ts; needs prettier as a devDependency), ruff format (python), dart format (flutter) or dotnet format whitespace (unity). Changes no files. Default false."
+        type: boolean
+        required: false
+        default: false
+      enable_type_check:
+        description: "Run the type check: tsc --noEmit (ts; needs typescript and tsconfig.json) or mypy / pyright (python; whichever the project installs). Not available for js, flutter (lint already reports type errors) or unity. Default false."
+        type: boolean
+        required: false
+        default: false
+      python_type_checker:
+        description: "Python type checker for enable_type_check: auto (whichever of mypy or pyright is installed), mypy or pyright."
+        type: string
+        required: false
+        default: 'auto'
+      enable_build_check:
+        description: "Run the build check: the package.json build script (js/ts), pip wheel (python), flutter build apk/web (flutter) or a Unity player build (unity; needs the unity_* secrets). Default false."
+        type: boolean
+        required: false
+        default: false
+      build_command:
+        description: "Build check (js/ts/python/flutter): a command to run instead of the default build. Empty uses the default."
+        type: string
+        required: false
+        default: ''
+      flutter_build_target:
+        description: "Build check, flutter: auto (apk when android/ exists, else web when web/ exists), apk, appbundle or web."
+        type: string
+        required: false
+        default: 'auto'
+      unity_build_target:
+        description: "Build check, unity: the Unity build target (StandaloneLinux64, StandaloneWindows64, WebGL, Android, ...)."
+        type: string
+        required: false
+        default: 'StandaloneLinux64'
+      enable_image_scan:
+        description: "Run the container image scan: builds image_dockerfile (never pushed) and scans the image's OS and language packages with osv-scanner. Blocks at image_severity_threshold. Default false."
+        type: boolean
+        required: false
+        default: false
+      image_dockerfile:
+        description: "Image scan: path to the Dockerfile, relative to working_dir."
+        type: string
+        required: false
+        default: 'Dockerfile'
+      image_context:
+        description: "Image scan: Docker build context, relative to working_dir."
+        type: string
+        required: false
+        default: '.'
+      image_target:
+        description: "Image scan: multi-stage build target to scan (the stage that ships). Empty builds the last stage."
+        type: string
+        required: false
+        default: ''
+      image_severity_threshold:
+        description: "Image scan: lowest severity that fails the check: LOW, MEDIUM, HIGH or CRITICAL."
+        type: string
+        required: false
+        default: 'HIGH'
+      enable_pr_title_check:
+        description: "Check that the PR title follows Conventional Commits (feat: ..., fix(scope): ...). Passes on non-PR events. Default false."
+        type: boolean
+        required: false
+        default: false
+      pr_title_types:
+        description: "PR title check: comma separated allowed types."
+        type: string
+        required: false
+        default: 'feat,fix,docs,style,refactor,perf,test,build,ci,chore,revert'
       python_version:
         description: "Python version to install when language is python, passed to actions/setup-python."
         type: string
         required: false
         default: '3.12'
+      flutter_version:
+        description: "Flutter version to install when language is flutter (e.g. '3.27.1', or '3.x'), passed to subosito/flutter-action. Empty installs the latest release on flutter_channel; pin an exact version for reproducible CI."
+        type: string
+        required: false
+        default: ''
+      flutter_channel:
+        description: "Flutter release channel when language is flutter: stable, beta, main or master."
+        type: string
+        required: false
+        default: 'stable'
+      unity_test_mode:
+        description: "Which Unity Test Framework tests to run when language is unity: all (EditMode and PlayMode), editmode or playmode."
+        type: string
+        required: false
+        default: 'all'
+      unity_coverage_options:
+        description: "Unity Code Coverage -coverageOptions when language is unity. The default writes the lcov/Cobertura report the coverage check reads (generateAdditionalReports) and covers only the project's own code under Assets/."
+        type: string
+        required: false
+        default: 'generateAdditionalMetrics;generateAdditionalReports;assemblyFilters:+<assets>'
       enable_cache:
-        description: "Reuse installed dependencies (node_modules, the package manager's download store, or the Python virtualenv) saved by earlier jobs and runs when the dependency files are unchanged. false always installs fresh."
+        description: "Reuse installed dependencies (node_modules, the package manager's download store, the Python virtualenv, the Flutter SDK and pub cache, or a Unity project's Library folder) saved by earlier jobs and runs when the dependency files are unchanged. false always installs fresh."
         type: boolean
         required: false
         default: true
@@ -201,6 +306,18 @@ on:
     secrets:
       ai_token:
         description: "API key for the LLM provider, normally the repo's AI_TOKEN secret. Required only when enable_llm_review is true. Map your AI_TOKEN secret to ai_token in the calling job's secrets block, or use secrets: inherit."
+        required: false
+      unity_license:
+        description: "Unity only: contents of the Unity license file (.ulf), for a Personal license. With unity_email and unity_password. Map your UNITY_LICENSE secret here, or use secrets: inherit."
+        required: false
+      unity_serial:
+        description: "Unity only: Unity serial number, for a Plus/Pro license (instead of unity_license). With unity_email and unity_password."
+        required: false
+      unity_email:
+        description: "Unity only: email of the Unity account the license belongs to. Required for unity unit tests."
+        required: false
+      unity_password:
+        description: "Unity only: password of that Unity account. Required for unity unit tests."
         required: false
 
 # Default to least privilege; individual jobs narrow further where they can
@@ -274,7 +391,7 @@ jobs:
       - name: Changed files
         id: changes
         if: inputs.enable_skip_unchanged && github.event_name == 'pull_request'
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/changes@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/changes@v1.6.0-rc.1
         with:
           skip_paths: ${{ inputs.skip_unchanged_paths }}
 
@@ -291,14 +408,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.6.0-rc.1
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
           python_version: ${{ inputs.python_version }}
+          flutter_version: ${{ inputs.flutter_version }}
+          flutter_channel: ${{ inputs.flutter_channel }}
           cache: ${{ inputs.enable_cache }}
       - name: Lint
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/lint@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/lint@v1.6.0-rc.1
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
@@ -314,17 +433,28 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.6.0-rc.1
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
           python_version: ${{ inputs.python_version }}
+          flutter_version: ${{ inputs.flutter_version }}
+          flutter_channel: ${{ inputs.flutter_channel }}
           cache: ${{ inputs.enable_cache }}
       - name: Unit test
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/unit-test@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/unit-test@v1.6.0-rc.1
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
+          cache: ${{ inputs.enable_cache }}
+          unity_test_mode: ${{ inputs.unity_test_mode }}
+          unity_coverage_options: ${{ inputs.unity_coverage_options }}
+          # Only this job gets the Unity secrets: it is the only one that
+          # starts the Unity Editor.
+          unity_license: ${{ secrets.unity_license }}
+          unity_serial: ${{ secrets.unity_serial }}
+          unity_email: ${{ secrets.unity_email }}
+          unity_password: ${{ secrets.unity_password }}
 
   coverage:
     name: Coverage
@@ -337,14 +467,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.6.0-rc.1
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
           python_version: ${{ inputs.python_version }}
+          flutter_version: ${{ inputs.flutter_version }}
+          flutter_channel: ${{ inputs.flutter_channel }}
           cache: ${{ inputs.enable_cache }}
       - name: Coverage
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/coverage@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/coverage@v1.6.0-rc.1
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
@@ -363,14 +495,16 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: Setup
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.6.0-rc.1
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
           python_version: ${{ inputs.python_version }}
+          flutter_version: ${{ inputs.flutter_version }}
+          flutter_channel: ${{ inputs.flutter_channel }}
           cache: ${{ inputs.enable_cache }}
       - name: Dependency scan
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/dependency-scan@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/dependency-scan@v1.6.0-rc.1
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
@@ -392,7 +526,7 @@ jobs:
           # and for the pull_request mode to be able to diff base..head.
           fetch-depth: 0
       - name: Secret scan
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/secret-scan@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/secret-scan@v1.6.0-rc.1
         with:
           working_dir: ${{ inputs.working_dir }}
 
@@ -410,13 +544,134 @@ jobs:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
       - name: SAST
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/sast@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/sast@v1.6.0-rc.1
         with:
           language: ${{ inputs.language }}
           working_dir: ${{ inputs.working_dir }}
           fail_on: ${{ inputs.sast_fail_on }}
           rulesets: ${{ inputs.sast_rulesets }}
           exclude_paths: ${{ inputs.sast_exclude_paths }}
+
+  format-check:
+    name: Format Check
+    if: inputs.enable_format_check && needs.validate-inputs.outputs.skip_unchanged != 'true'
+    needs: validate-inputs
+    runs-on: ${{ inputs.runner_label }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.6.0-rc.1
+        with:
+          language: ${{ inputs.language }}
+          working_dir: ${{ inputs.working_dir }}
+          python_version: ${{ inputs.python_version }}
+          flutter_version: ${{ inputs.flutter_version }}
+          flutter_channel: ${{ inputs.flutter_channel }}
+          cache: ${{ inputs.enable_cache }}
+      - name: Format check
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/format@v1.6.0-rc.1
+        with:
+          language: ${{ inputs.language }}
+          working_dir: ${{ inputs.working_dir }}
+
+  type-check:
+    name: Type Check
+    if: inputs.enable_type_check && needs.validate-inputs.outputs.skip_unchanged != 'true'
+    needs: validate-inputs
+    runs-on: ${{ inputs.runner_label }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.6.0-rc.1
+        with:
+          language: ${{ inputs.language }}
+          working_dir: ${{ inputs.working_dir }}
+          python_version: ${{ inputs.python_version }}
+          flutter_version: ${{ inputs.flutter_version }}
+          flutter_channel: ${{ inputs.flutter_channel }}
+          cache: ${{ inputs.enable_cache }}
+      - name: Type check
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/type-check@v1.6.0-rc.1
+        with:
+          language: ${{ inputs.language }}
+          working_dir: ${{ inputs.working_dir }}
+          python_type_checker: ${{ inputs.python_type_checker }}
+
+  build-check:
+    name: Build Check
+    if: inputs.enable_build_check && needs.validate-inputs.outputs.skip_unchanged != 'true'
+    needs: validate-inputs
+    runs-on: ${{ inputs.runner_label }}
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Setup
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/setup@v1.6.0-rc.1
+        with:
+          language: ${{ inputs.language }}
+          working_dir: ${{ inputs.working_dir }}
+          python_version: ${{ inputs.python_version }}
+          flutter_version: ${{ inputs.flutter_version }}
+          flutter_channel: ${{ inputs.flutter_channel }}
+          cache: ${{ inputs.enable_cache }}
+      - name: Build check
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/build@v1.6.0-rc.1
+        with:
+          language: ${{ inputs.language }}
+          working_dir: ${{ inputs.working_dir }}
+          build_command: ${{ inputs.build_command }}
+          flutter_build_target: ${{ inputs.flutter_build_target }}
+          unity_build_target: ${{ inputs.unity_build_target }}
+          cache: ${{ inputs.enable_cache }}
+          # The Unity secrets reach only the two jobs that start the editor.
+          unity_license: ${{ secrets.unity_license }}
+          unity_serial: ${{ secrets.unity_serial }}
+          unity_email: ${{ secrets.unity_email }}
+          unity_password: ${{ secrets.unity_password }}
+
+  image-scan:
+    name: Image Scan
+    if: inputs.enable_image_scan
+    needs: validate-inputs
+    runs-on: ${{ inputs.runner_label }}
+    permissions:
+      contents: read
+      actions: read # required by github/codeql-action/upload-sarif on private repos; see github/codeql-action#2117
+      security-events: write # required by github/codeql-action/upload-sarif
+    steps:
+      # No Setup step: docker build installs whatever the Dockerfile says.
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+      - name: Image scan
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/image-scan@v1.6.0-rc.1
+        with:
+          working_dir: ${{ inputs.working_dir }}
+          dockerfile: ${{ inputs.image_dockerfile }}
+          context: ${{ inputs.image_context }}
+          target: ${{ inputs.image_target }}
+          severity_threshold: ${{ inputs.image_severity_threshold }}
+
+  pr-title:
+    name: PR Title
+    if: inputs.enable_pr_title_check
+    needs: validate-inputs
+    runs-on: ${{ inputs.runner_label }}
+    permissions:
+      contents: read
+    steps:
+      # No checkout: the title comes from the event, never from the code.
+      - name: PR title
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/pr-title@v1.6.0-rc.1
+        with:
+          types: ${{ inputs.pr_title_types }}
 
   # --- Advisory AI review (two jobs) -------------------------------------
   # Both jobs are continue-on-error: a missing token, a rejected token or a
@@ -437,7 +692,7 @@ jobs:
     steps:
       - name: Preflight
         id: preflight
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/llm-review@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/llm-review@v1.6.0-rc.1
         with:
           mode: preflight
           language: ${{ inputs.language }}
@@ -451,7 +706,7 @@ jobs:
     # !cancelled() instead of the implicit success(): the review must run when
     # the other checks FAILED, since explaining those failures is the point.
     if: ${{ !cancelled() && inputs.enable_llm_review && needs.llm-preflight.outputs.ready == 'true' }}
-    needs: [validate-inputs, llm-preflight, lint, unit-test, coverage, dependency-scan, secret-scan, sast]
+    needs: [validate-inputs, llm-preflight, lint, unit-test, coverage, dependency-scan, secret-scan, sast, format-check, type-check, build-check, image-scan, pr-title]
     runs-on: ${{ inputs.runner_label }}
     continue-on-error: true
     permissions:
@@ -464,7 +719,7 @@ jobs:
           # Full history so the PR diff (base...head) can be computed.
           fetch-depth: 0
       - name: Review
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/llm-review@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/llm-review@v1.6.0-rc.1
         with:
           mode: review
           language: ${{ inputs.language }}
@@ -493,6 +748,16 @@ jobs:
           dependency_scan_result: ${{ needs.dependency-scan.result }}
           secret_scan_result: ${{ needs.secret-scan.result }}
           sast_result: ${{ needs.sast.result }}
+          format_check_enabled: ${{ inputs.enable_format_check }}
+          format_check_result: ${{ needs.format-check.result }}
+          type_check_enabled: ${{ inputs.enable_type_check }}
+          type_check_result: ${{ needs.type-check.result }}
+          build_check_enabled: ${{ inputs.enable_build_check }}
+          build_check_result: ${{ needs.build-check.result }}
+          image_scan_enabled: ${{ inputs.enable_image_scan }}
+          image_scan_result: ${{ needs.image-scan.result }}
+          pr_title_enabled: ${{ inputs.enable_pr_title_check }}
+          pr_title_result: ${{ needs.pr-title.result }}
           coverage_threshold: ${{ inputs.coverage_threshold }}
           skipped_unchanged: ${{ needs.validate-inputs.outputs.skip_unchanged }}
 
@@ -504,14 +769,14 @@ jobs:
   ci-result:
     name: CI Result
     if: ${{ !cancelled() }}
-    needs: [validate-inputs, lint, unit-test, coverage, dependency-scan, secret-scan, sast]
+    needs: [validate-inputs, lint, unit-test, coverage, dependency-scan, secret-scan, sast, format-check, type-check, build-check, image-scan, pr-title]
     runs-on: ${{ inputs.runner_label }}
     permissions:
       contents: read
       pull-requests: write # only used with enable_summary_comment; never contents: write
     steps:
       - name: CI Result
-        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/ci-result@v1.5.0
+        uses: DevAnsh-Digital-Solutions/github-action-runner/.github/actions/ci-result@v1.6.0-rc.1
         with:
           validate_result: ${{ needs.validate-inputs.result }}
           lint_enabled: ${{ inputs.enable_lint }}
@@ -526,6 +791,16 @@ jobs:
           secret_scan_result: ${{ needs.secret-scan.result }}
           sast_enabled: ${{ inputs.enable_sast }}
           sast_result: ${{ needs.sast.result }}
+          format_check_enabled: ${{ inputs.enable_format_check }}
+          format_check_result: ${{ needs.format-check.result }}
+          type_check_enabled: ${{ inputs.enable_type_check }}
+          type_check_result: ${{ needs.type-check.result }}
+          build_check_enabled: ${{ inputs.enable_build_check }}
+          build_check_result: ${{ needs.build-check.result }}
+          image_scan_enabled: ${{ inputs.enable_image_scan }}
+          image_scan_result: ${{ needs.image-scan.result }}
+          pr_title_enabled: ${{ inputs.enable_pr_title_check }}
+          pr_title_result: ${{ needs.pr-title.result }}
           coverage_threshold: ${{ inputs.coverage_threshold }}
           # Lint/tests/coverage skipped on a docs-only PR count as not needed.
           skipped_unchanged: ${{ needs.validate-inputs.outputs.skip_unchanged }}

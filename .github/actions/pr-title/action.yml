@@ -1,0 +1,98 @@
+# .github/actions/pr-title/action.yml
+#
+# What: Checks that the pull request's title follows Conventional Commits,
+#       "<type>[(<scope>)][!]: <description>" (e.g. "feat(cart): add a tax
+#       option"), with <type> from an allow-list. Squash-merge commit
+#       messages, changelogs and the Notion ticket comment's "Type of change"
+#       all read the type from the title. GitHub's own revert title
+#       ('Revert "..."') is accepted. On any event other than pull_request
+#       there is no title, so the check passes and says so. The verdict is
+#       written to $GITHUB_STEP_SUMMARY and uploaded as the "pr-title-results"
+#       artifact for the CI Result job and the AI review.
+# Languages: all (it reads no code; there is no `language` input).
+# Needs: nothing but `node` (preinstalled on GitHub-hosted runners). No
+#        checkout and no secrets.
+# Exits non-zero on: an invalid `types` list, or a title that does not match
+#        the format (the message says what is wrong and shows an example).
+# Note: GitHub re-runs a pull_request workflow on a title edit only if the
+#        consumer's trigger lists the `edited` type; otherwise re-run the job
+#        (or push) after fixing the title.
+name: PR Title
+description: Checks the pull request title follows Conventional Commits (feat:, fix:, ...).
+
+inputs:
+  types:
+    description: "Comma separated allowed types."
+    required: false
+    default: 'feat,fix,docs,style,refactor,perf,test,build,ci,chore,revert'
+
+runs:
+  using: composite
+  steps:
+    - name: Check PR title
+      id: check
+      # No -e: the checker's exit code is the verdict and is captured below.
+      shell: bash --noprofile --norc -o pipefail {0}
+      env:
+        # The title is untrusted PR content: it reaches the checker through
+        # the environment and a file, never through the script text.
+        PR_TITLE: ${{ github.event.pull_request.title }}
+        EVENT_NAME: ${{ github.event_name }}
+        TYPES: ${{ inputs.types }}
+      run: |
+        set -uo pipefail # no -e: the checker's exit code is captured below
+        # shellcheck disable=SC1091 # only resolvable at runtime, relative to the composite action's own checkout
+        source "${GITHUB_ACTION_PATH}/../../../scripts/lib.sh"
+        set +e # lib.sh turns -e back on; this step captures exit codes itself
+        out_dir="${RUNNER_TEMP}/pr-title"
+        mkdir -p "${out_dir}"
+        if [ "${EVENT_NAME}" != "pull_request" ]; then
+          # Pushes, nightly and manual runs have no PR title: nothing to check.
+          node "${GITHUB_ACTION_PATH}/../../../scripts/tool-findings.mjs" summary "${out_dir}/check-summary.json" pr-title true "not a pull request (${EVENT_NAME}): no title to check" \
+            || die "could not write the PR title summary"
+          summary "### PR title: not checked (${EVENT_NAME} has no pull request title)"
+          echo "outcome=pass" >> "$GITHUB_OUTPUT"
+          exit 0
+        fi
+        printf '%s' "${PR_TITLE}" > "${out_dir}/title.txt"
+        node "${GITHUB_ACTION_PATH}/../../../scripts/check-pr-title.mjs" "${out_dir}/title.txt" "${TYPES}" "${out_dir}/check-summary.json" > "${out_dir}/verdict.txt"
+        code=$?
+        case "${code}" in
+          0) echo "outcome=pass" >> "$GITHUB_OUTPUT" ;;
+          1) echo "outcome=findings" >> "$GITHUB_OUTPUT" ;;
+          *)
+            echo "outcome=crash" >> "$GITHUB_OUTPUT"
+            die "the PR title checker could not run (exit ${code}): check the types input, '${TYPES}' — it must be a comma separated list of lowercase types."
+            ;;
+        esac
+        verdict="$(cat "${out_dir}/verdict.txt")"
+        if [ "${code}" -eq 0 ]; then
+          summary "### PR title: pass"
+          summary "${verdict}"
+        else
+          summary "### PR title: findings"
+          summary "${verdict}"
+          summary ""
+          summary "Expected \`<type>: <description>\` or \`<type>(<scope>): <description>\`, for example \`feat: add a tax option\` or \`fix(cart): round totals\`. Add \`!\` before the colon for a breaking change. Allowed types: \`${TYPES}\`."
+        fi
+
+    - name: Upload PR title result artifact
+      if: steps.check.outputs.outcome != 'crash'
+      uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+      with:
+        name: pr-title-results
+        path: ${{ runner.temp }}/pr-title/check-summary.json
+        if-no-files-found: warn
+        retention-days: 7
+
+    - name: Enforce PR title result
+      if: steps.check.outputs.outcome != 'pass'
+      shell: bash
+      env:
+        OUTCOME: ${{ steps.check.outputs.outcome }}
+      run: |
+        set -euo pipefail
+        verdict="$(cat "${RUNNER_TEMP}/pr-title/verdict.txt" 2>/dev/null || true)"
+        [ -n "${verdict}" ] || verdict="not a valid Conventional Commits title (see the step above)"
+        echo "::error title=PR title::The pull request title is ${verdict}. Edit the title (for example 'feat: add a tax option'), then re-run this job or push again."
+        exit 1
